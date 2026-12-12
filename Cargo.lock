@@ -3460,7 +3460,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rcua-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "rcua-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rcua-protocol",
  "rcua-server",
@@ -3493,7 +3493,7 @@ dependencies = [
 
 [[package]]
 name = "rcua-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3515,7 +3515,7 @@ dependencies = [
 
 [[package]]
 name = "rcua-platform"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "rcua-protocol",
@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "rcua-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -3539,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "rcua-process"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3555,7 +3555,7 @@ dependencies = [
 
 [[package]]
 name = "rcua-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -3565,7 +3565,7 @@ dependencies = [
 
 [[package]]
 name = "rcua-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3591,7 +3591,7 @@ dependencies = [
 
 [[package]]
 name = "rcua-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
