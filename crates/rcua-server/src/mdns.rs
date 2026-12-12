@@ -54,48 +54,52 @@ impl LanDiscovery {
         if let Ok(rx) = daemon.browse(SERVICE_TYPE) {
             let map = Arc::clone(&discovered);
             let self_instance = format!("{instance_id}.{SERVICE_TYPE}");
-            tokio::task::spawn_blocking(move || {
-                while let Ok(event) = rx.recv() {
-                    match event {
-                        ServiceEvent::ServiceResolved(info) => {
-                            let full = info.get_fullname().to_string();
-                            if full == self_instance {
-                                continue;
+            let _ = std::thread::Builder::new()
+                .name("rcua-mdns".into())
+                .spawn(move || {
+                    while let Ok(event) = rx.recv() {
+                        match event {
+                            ServiceEvent::ServiceResolved(info) => {
+                                let full = info.get_fullname().to_string();
+                                if full == self_instance {
+                                    continue;
+                                }
+                                let ip = info
+                                    .get_addresses_v4()
+                                    .into_iter()
+                                    .next()
+                                    .map(|a| a.to_string())
+                                    .unwrap_or_else(|| {
+                                        info.get_hostname().trim_end_matches('.').to_string()
+                                    });
+                                let port = info.get_port();
+                                let props = info.get_properties();
+                                let peer_name = props
+                                    .get_property_val_str("node_name")
+                                    .unwrap_or(&ip)
+                                    .to_string();
+                                let peer = DiscoveredPeer {
+                                    instance_name: full.clone(),
+                                    node_name: peer_name,
+                                    host: ip.clone(),
+                                    port,
+                                    url: format!("http://{ip}:{port}"),
+                                    os: props.get_property_val_str("os").map(str::to_string),
+                                    arch: props.get_property_val_str("arch").map(str::to_string),
+                                    version: props
+                                        .get_property_val_str("version")
+                                        .map(str::to_string),
+                                    configured_peer_id: None,
+                                };
+                                map.write().insert(full, peer);
                             }
-                            let ip = info
-                                .get_addresses_v4()
-                                .into_iter()
-                                .next()
-                                .map(|a| a.to_string())
-                                .unwrap_or_else(|| {
-                                    info.get_hostname().trim_end_matches('.').to_string()
-                                });
-                            let port = info.get_port();
-                            let props = info.get_properties();
-                            let peer_name = props
-                                .get_property_val_str("node_name")
-                                .unwrap_or(&ip)
-                                .to_string();
-                            let peer = DiscoveredPeer {
-                                instance_name: full.clone(),
-                                node_name: peer_name,
-                                host: ip.clone(),
-                                port,
-                                url: format!("http://{ip}:{port}"),
-                                os: props.get_property_val_str("os").map(str::to_string),
-                                arch: props.get_property_val_str("arch").map(str::to_string),
-                                version: props.get_property_val_str("version").map(str::to_string),
-                                configured_peer_id: None,
-                            };
-                            map.write().insert(full, peer);
+                            ServiceEvent::ServiceRemoved(_, full) => {
+                                map.write().remove(&full);
+                            }
+                            _ => {}
                         }
-                        ServiceEvent::ServiceRemoved(_, full) => {
-                            map.write().remove(&full);
-                        }
-                        _ => {}
                     }
-                }
-            });
+                });
         }
 
         Self {
