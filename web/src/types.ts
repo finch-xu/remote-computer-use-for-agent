@@ -1,0 +1,178 @@
+export type GuiDriverMode = "auto" | "cua_sidecar" | "native_fallback";
+export type CommandPolicyMode = "strict_build" | "standard_dev" | "unrestricted";
+export type GuiScopeMode = "managed_app_only" | "full_desktop";
+export type ScriptRuntime = "python" | "type_script" | "java_script";
+export type RuntimeControlState = "running" | "paused" | "killed";
+export type PermissionState = "granted" | "denied" | "stale" | "not_required" | "unknown";
+
+export interface AllowedRoot {
+  path: string;
+  read_only: boolean;
+  label?: string | null;
+}
+
+export interface ScriptPolicy {
+  enabled: boolean;
+  allowed_runtimes: ScriptRuntime[];
+  allow_local_api_callback: boolean;
+  allow_ephemeral_deps: boolean;
+  max_timeout_secs: number;
+}
+
+export interface PolicyConfig {
+  allowed_roots: AllowedRoot[];
+  command_mode: CommandPolicyMode;
+  extra_allowed_commands: string[];
+  extra_denied_commands: string[];
+  env_passthrough: string[];
+  script_policy: ScriptPolicy;
+  gui_scope: GuiScopeMode;
+}
+
+export interface PeerConfig {
+  id: string;
+  name: string;
+  url: string;
+  token: string;
+  enabled: boolean;
+}
+
+export interface NodeConfig {
+  node_name: string;
+  listen_host: string;
+  listen_port: number;
+  auth_token: string;
+  language: string;
+  gui_driver_mode: GuiDriverMode;
+  cua_driver_path?: string | null;
+  keep_awake_on_session: boolean;
+  minimize_to_tray: boolean;
+  policy: PolicyConfig;
+  peers: PeerConfig[];
+}
+
+export interface DisplayInfo {
+  id: number;
+  name: string;
+  width: number;
+  height: number;
+  scale_factor: number;
+  is_primary: boolean;
+}
+
+export interface ToolchainInfo {
+  name: string;
+  path: string;
+  version?: string | null;
+}
+
+export interface PermissionItem {
+  id: string;
+  name: string;
+  state: PermissionState;
+  source: string;
+  hint?: string | null;
+}
+
+export interface PermissionReport {
+  platform: string;
+  all_ready: boolean;
+  screen_locked: boolean;
+  cua_driver_available: boolean;
+  cua_driver_version?: string | null;
+  items: PermissionItem[];
+}
+
+export interface NodeInfo {
+  node_name: string;
+  version: string;
+  os: string;
+  arch: string;
+  lan_addresses: string[];
+  listen_port: number;
+  control_state: RuntimeControlState;
+  active_gui_driver: string;
+  displays: DisplayInfo[];
+  toolchains: ToolchainInfo[];
+  script_runtimes: ToolchainInfo[];
+  allowed_roots: AllowedRoot[];
+  permissions: PermissionReport;
+}
+
+export interface ProcessInfo {
+  proc_id: string;
+  pid: number;
+  program: string;
+  cwd: string;
+  label?: string | null;
+  running: boolean;
+  exit_code?: number | null;
+  started_at: string;
+  cdp_port?: number | null;
+  panic_summary?: string | null;
+}
+
+export interface AuditEvent {
+  id: string;
+  timestamp: string;
+  kind: string;
+  summary: string;
+  allowed: boolean;
+  detail?: string | null;
+  highlight_point?: [number, number] | null;
+}
+
+export interface BrowseResponse {
+  path: string;
+  parent?: string | null;
+  directories: { name: string; path: string; is_dir: boolean; size: number }[];
+}
+
+export interface MonitorFrame {
+  event: "frame";
+  timestamp: string;
+  mime: string;
+  data_b64: string;
+  width: number;
+  height: number;
+  highlight_point?: [number, number] | null;
+}
+
+export interface DiscoveredPeer {
+  instance_name: string;
+  node_name: string;
+  host: string;
+  port: number;
+  url: string;
+  os?: string | null;
+  arch?: string | null;
+  version?: string | null;
+  configured_peer_id?: string | null;
+}
+
+export interface LogLine {
+  seq: number;
+  stream: string;
+  timestamp: string;
+  text: string;
+}
+
+export interface ProcessLogsResponse {
+  proc_id: string;
+  running: boolean;
+  exit_code?: number | null;
+  next_cursor: number;
+  lines: LogLine[];
+  panic_summary?: string | null;
+}
+
+export interface CrashSummaryResponse {
+  proc_id: string;
+  running: boolean;
+  exit_code?: number | null;
+  panic_summary?: string | null;
+  recent_stderr: string[];
+  frames_captured: number;
+  flight_record_mime?: string | null;
+  flight_record_b64?: string | null;
+}

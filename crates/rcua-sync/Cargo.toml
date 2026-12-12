@@ -1,0 +1,17 @@
+[package]
+name = "rcua-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+blake3.workspace = true
+ignore.workspace = true
+rcua-policy.workspace = true
+rcua-protocol.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile = "3.19"

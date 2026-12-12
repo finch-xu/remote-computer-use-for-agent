@@ -1,0 +1,19 @@
+[package]
+name = "rcua-process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+rcua-platform.workspace = true
+rcua-policy.workspace = true
+rcua-protocol.workspace = true
+regex.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3.19"

@@ -1,2 +1,95 @@
-# remote-computer-use-for-agent
-remote computer use for agent
+# rcua — Remote Computer Use for Agent
+
+**`rcua`** is a cross-platform remote desktop & build-debug control node built with **Tauri 2 + Rust + React 19** that exposes a **universal MCP (Model Context Protocol)** interface for Coding Agents (Claude Code, Cursor, Antigravity, Codex, etc.).
+
+Run it on any LAN desktop computer (**macOS / Windows / Linux Desktop**) to let your local AI Coding Agent safely sync code, compile & package cross-platform GUI apps (**Tauri 2**, **Rust GPUI**, **Go GUI**), launch them, inspect screenshots/accessibility trees/logs, run verification scripts (**Python / TypeScript / JavaScript**), and debug crashes end-to-end.
+
+## Key Features
+
+- **Unified Desktop GUI + LAN Web Console (Tauri 2 + React 19 + i18n)**: One React 19 frontend serves both the local Tauri 2 desktop window (native system tray, close-to-tray, native folder picker, global kill-switch shortcut) and the embedded LAN Web Console (`http://<target-ip>:9527`). Ships with English (`en`, default) and Simplified Chinese (`zh-CN`) synced dynamically across UI, window title, and native tray menu.
+- **LAN Multi-Node Discovery & Aggregation**: Automatic mDNS (`_rcua._tcp.local.`) discovery of LAN nodes, token pairing, and `_peer` MCP forwarding so one local MCP endpoint can orchestrate Windows + macOS + Linux machines together.
+- **Crash Flight Recorder & `gui_wait`**: Ring-buffer contact-sheet filmstrip (`debug_crash_summary`) + `gui_wait` (`window_ready`, `visual_stable`, `text_present`) + Rust/Go panic stack extraction.
+- **Lightweight Client SDKs**: Zero-dependency Python (`sdks/python/rcua_client.py`) and TypeScript (`sdks/typescript/index.ts`) SDKs for cross-machine E2E test scripts.
+- **Host Safety Guardrails**:
+  - **Workspace Directory Jail (`allowed_roots`)** with symlink-escape protection and hard-blocked sensitive paths (`.ssh`, `.aws`, Keychains, browser profiles).
+  - **3-Tier Command Policy**: `StrictBuild` (default), `StandardDev`, and `Unrestricted`.
+  - **Window Interaction Scope Lock**: `ManagedAppOnly` vs `FullDesktop`.
+  - **Instant Pause & Emergency Kill Switch** (Web UI, Tray menu, and global hotkey `Ctrl+Alt+Shift+Esc`).
+- **Hybrid GUI Driver (`cua-driver` MIT + Native Fallback)**:
+  - Integrates [`trycua/cua`](https://github.com/trycua/cua)'s MIT-licensed `cua-driver` when installed/bundled (reusing its OS permission doctor, accessibility tree, and background input delivery).
+  - Built-in zero-dependency native Rust fallback (`xcap` + `enigo`) with window-scoped capture, optional 100px logical coordinate grid for custom GPU renderers (GPUI/Fyne/Gio), visual settling, and pixel diff detection.
+- **Universal MCP + Code-Mode Scripting**:
+  - Native **MCP Streamable HTTP** at `POST /mcp` (`Authorization: Bearer <token>`).
+  - `rcua mcp-proxy` stdio bridge adding transparent incremental `workspace_sync` (respects `.gitignore`, preserves remote `target/` & `node_modules/` build caches).
+  - `script_run` for Agent-authored Python (`uv`/`python3`), TypeScript (`bun`/`tsx`), and JavaScript (`bun`/`node`) scripts with automatic `RCUA_LOCAL_API` Code-Mode helpers.
+
+## Quick Start
+
+### 1. Build the unified React 19 UI
+
+```bash
+pnpm --dir web install
+pnpm --dir web build
+```
+
+### 2. Run the Desktop App (Tauri 2 + System Tray + Embedded LAN Web UI)
+
+```bash
+cd apps/rcua-desktop/src-tauri && cargo tauri dev
+```
+
+Or run in headless CLI mode:
+
+```bash
+cargo run -p rcua-cli -- serve
+```
+
+Open `http://<host-lan-ip>:9527` from any browser on your LAN (or use the desktop window directly) to configure authorized workspaces, inspect OS permissions, and copy your MCP config JSON.
+
+### 3. Connect Your Coding Agent (MCP)
+
+**Option A — Streamable HTTP (Direct):**
+
+```json
+{
+  "mcpServers": {
+    "remote-pc": {
+      "type": "http",
+      "url": "http://192.168.1.50:9527/mcp",
+      "headers": {
+        "Authorization": "Bearer rcua_your_token"
+      }
+    }
+  }
+}
+```
+
+**Option B — Local CLI Proxy (enables transparent `workspace_sync`):**
+
+```json
+{
+  "mcpServers": {
+    "remote-pc": {
+      "command": "rcua",
+      "args": ["mcp-proxy", "--url", "http://192.168.1.50:9527", "--token", "rcua_your_token"]
+    }
+  }
+}
+```
+
+## Workspace Layout
+
+- `crates/rcua-protocol` — Shared MCP, REST, WebSocket, and policy schemas
+- `crates/rcua-policy` — Directory jail, command/script policies, window scope lock, audit log
+- `crates/rcua-sync` — Incremental `blake3` + `zstd` workspace sync preserving remote build caches
+- `crates/rcua-platform` — Display/DPI, toolchain/runtime probing, `cua-driver`/native permission doctor, keep-awake
+- `crates/rcua-process` — Build/app runner, incremental log cursors, Rust/Go panic extraction, `script_run`
+- `crates/rcua-gui` — `GuiDriver` trait, `cua-driver` adapter, `xcap`+`enigo` native fallback, visual diff
+- `crates/rcua-server` — Axum HTTP/WS server, MCP Streamable HTTP gateway, `rust-embed` Web UI
+- `crates/rcua-cli` — `rcua` CLI (`serve`, `mcp-proxy`, `sync`)
+- `apps/rcua-desktop` — Tauri 2 desktop window, system tray, and global emergency shortcut
+- `web/` — Unified React 19 + TypeScript + Vite 6 + Tailwind CSS v4 management UI
+
+## License
+
+MIT
