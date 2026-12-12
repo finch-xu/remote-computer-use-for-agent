@@ -15,9 +15,10 @@ Run it on any LAN desktop computer (**macOS / Windows / Linux Desktop**) to let 
   - **3-Tier Command Policy**: `StrictBuild` (default), `StandardDev`, and `Unrestricted`.
   - **Window Interaction Scope Lock**: `ManagedAppOnly` vs `FullDesktop`.
   - **Instant Pause & Emergency Kill Switch** (Web UI, Tray menu, and global hotkey `Ctrl+Alt+Shift+Esc`).
-- **Hybrid GUI Driver (`cua-driver` MIT + Native Fallback)**:
-  - Integrates [`trycua/cua`](https://github.com/trycua/cua)'s MIT-licensed `cua-driver` when installed/bundled (reusing its OS permission doctor, accessibility tree, and background input delivery).
-  - Built-in zero-dependency native Rust fallback (`xcap` + `enigo`) with window-scoped capture, optional 100px logical coordinate grid for custom GPU renderers (GPUI/Fyne/Gio), visual settling, and pixel diff detection.
+- **Pure `cua-driver` Background GUI Engine (Non-Intrusive, Zero Mouse-Stealing)**:
+  - Runs exclusively through [`trycua/cua`](https://github.com/trycua/cua)'s MIT-licensed `cua-driver` via a persistent stdio MCP sidecar (`cua-driver mcp`).
+  - Delivers clicks, typing, hotkeys, drags, scrolling, screenshots, and OS Accessibility Trees in the background without stealing your physical mouse cursor or window focus.
+  - Windows release installers (NSIS / MSI) and CLI zips automatically bundle `cua-driver.exe` right next to `rcua.exe` out of the box.
 - **Universal MCP + Code-Mode Scripting**:
   - Native **MCP Streamable HTTP** at `POST /mcp` (`Authorization: Bearer <token>`).
   - `rcua mcp-proxy` stdio bridge adding transparent incremental `workspace_sync` (respects `.gitignore`, preserves remote `target/` & `node_modules/` build caches).
@@ -84,7 +85,7 @@ Open `http://<host-lan-ip>:9527` from any browser on your LAN (or use the deskto
 - `crates/rcua-sync` — Incremental `blake3` + `zstd` workspace sync preserving remote build caches
 - `crates/rcua-platform` — Display/DPI, toolchain/runtime probing, `cua-driver`/native permission doctor, keep-awake
 - `crates/rcua-process` — Build/app runner, incremental log cursors, Rust/Go panic extraction, `script_run`
-- `crates/rcua-gui` — `GuiDriver` trait, `cua-driver` adapter, `xcap`+`enigo` native fallback, visual diff
+- `crates/rcua-gui` — `GuiDriver` trait, persistent `cua-driver mcp` background adapter, visual diff, flight recorder
 - `crates/rcua-server` — Axum HTTP/WS server, MCP Streamable HTTP gateway, `rust-embed` Web UI
 - `crates/rcua-cli` — `rcua` CLI (`serve`, `mcp-proxy`, `sync`)
 - `apps/rcua-desktop` — Tauri 2 desktop window, system tray, and global emergency shortcut

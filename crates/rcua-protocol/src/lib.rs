@@ -8,14 +8,15 @@ pub const DEFAULT_PORT: u16 = 9527;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GuiDriverMode {
-    Auto,
+    /// Pure `cua-driver` sidecar mode (background A11y & input delivery without stealing the physical mouse).
+    /// Accepts legacy `"auto"` and `"native_fallback"` values from older config files so upgrades stay seamless.
+    #[serde(alias = "auto", alias = "native_fallback")]
     CuaSidecar,
-    NativeFallback,
 }
 
 impl Default for GuiDriverMode {
     fn default() -> Self {
-        Self::Auto
+        Self::CuaSidecar
     }
 }
 
@@ -232,7 +233,7 @@ impl Default for NodeConfig {
             listen_port: DEFAULT_PORT,
             auth_token: generate_auth_token(),
             language: default_language(),
-            gui_driver_mode: GuiDriverMode::Auto,
+            gui_driver_mode: GuiDriverMode::CuaSidecar,
             cua_driver_path: None,
             keep_awake_on_session: true,
             minimize_to_tray: true,
@@ -757,4 +758,21 @@ pub enum MonitorWsMessage {
         height: u32,
         highlight_point: Option<(i32, i32)>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_driver_mode_accepts_legacy_values_as_cua_sidecar() {
+        for raw in ["\"cua_sidecar\"", "\"auto\"", "\"native_fallback\""] {
+            let parsed: GuiDriverMode = serde_json::from_str(raw).expect("parse legacy mode");
+            assert_eq!(parsed, GuiDriverMode::CuaSidecar);
+        }
+        assert_eq!(
+            serde_json::to_string(&GuiDriverMode::CuaSidecar).unwrap(),
+            "\"cua_sidecar\""
+        );
+    }
 }

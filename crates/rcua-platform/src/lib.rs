@@ -157,38 +157,108 @@ pub fn find_in_path(bin: &str) -> Option<PathBuf> {
     None
 }
 
-/// Locate the `cua-driver` binary (configured path, bundled sidecar next to exe, or PATH).
+/// Locate the `cua-driver` binary (configured path, `RCUA_CUA_DRIVER_PATH`, bundled sidecar next to exe,
+/// official OS installation directories, or `PATH`).
 pub fn resolve_cua_driver_binary(configured: Option<&str>) -> Option<PathBuf> {
-    if let Some(p) = configured {
+    if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
         let pb = PathBuf::from(p);
         if pb.is_file() {
             return Some(pb);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            #[cfg(windows)]
-            let sidecar_name = "cua-driver.exe";
-            #[cfg(not(windows))]
-            let sidecar_name = "cua-driver";
-            let sidecar = dir.join(sidecar_name);
-            if sidecar.is_file() {
-                return Some(sidecar);
+    if let Ok(env_path) = std::env::var("RCUA_CUA_DRIVER_PATH") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let pb = PathBuf::from(trimmed);
+            if pb.is_file() {
+                return Some(pb);
             }
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let app_bin = PathBuf::from("/Applications/CuaDriver.app/Contents/MacOS/cua-driver");
-        if app_bin.is_file() {
-            return Some(app_bin);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            #[cfg(windows)]
+            let sidecar_candidates = [
+                "cua-driver.exe",
+                "cua-driver-x86_64-pc-windows-msvc.exe",
+                "cua-driver-aarch64-pc-windows-msvc.exe",
+            ];
+            #[cfg(not(windows))]
+            let sidecar_candidates = [
+                "cua-driver",
+                "cua-driver-aarch64-apple-darwin",
+                "cua-driver-x86_64-apple-darwin",
+                "cua-driver-x86_64-unknown-linux-gnu",
+                "cua-driver-aarch64-unknown-linux-gnu",
+            ];
+            for name in sidecar_candidates {
+                let sidecar = dir.join(name);
+                if sidecar.is_file() {
+                    return Some(sidecar);
+                }
+                let nested = dir.join("binaries").join(name);
+                if nested.is_file() {
+                    return Some(nested);
+                }
+            }
         }
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut win_candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app_data);
+            // Canonical v0.2.14+ Windows install layout from `https://cua.ai/driver/install.ps1`
+            win_candidates.push(base.join("Programs").join("Cua").join("cua-driver").join("bin").join("cua-driver.exe"));
+            // Legacy v0.2.13 and earlier install layout
+            win_candidates.push(base.join("Programs").join("trycua").join("cua-driver-rs").join("bin").join("cua-driver.exe"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            win_candidates.push(home.join(".cua-driver").join("packages").join("current").join("cua-driver.exe"));
+            win_candidates.push(home.join(".cua-driver-rs").join("packages").join("current").join("cua-driver.exe"));
+        }
+        for candidate in win_candidates {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut mac_candidates = vec![
+            PathBuf::from("/Applications/CuaDriver.app/Contents/MacOS/cua-driver"),
+            PathBuf::from("/opt/homebrew/bin/cua-driver"),
+            PathBuf::from("/usr/local/bin/cua-driver"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            mac_candidates.push(home.join(".local").join("bin").join("cua-driver"));
+        }
+        for candidate in mac_candidates {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut linux_candidates = vec![PathBuf::from("/usr/local/bin/cua-driver")];
+        if let Some(home) = dirs::home_dir() {
+            linux_candidates.push(home.join(".local").join("bin").join("cua-driver"));
+        }
+        for candidate in linux_candidates {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
     find_in_path("cua-driver")
 }
 
-/// Run permission diagnostics: reuses `cua-driver permissions status --json` when available,
-/// and augments with native OS permission checks so Permission Doctor works out of the box.
+/// Run permission diagnostics powered by `cua-driver` (pure CUA mode).
 pub fn check_permissions(configured_cua_path: Option<&str>) -> PermissionReport {
     let cua_bin = resolve_cua_driver_binary(configured_cua_path);
     let cua_version = cua_bin.as_ref().and_then(|bin| {
@@ -219,18 +289,32 @@ pub fn check_permissions(configured_cua_path: Option<&str>) -> PermissionReport 
                 }
             }
         }
+        if !used_cua {
+            collect_native_permissions(&mut items, true);
+        }
+    } else {
+        #[cfg(target_os = "windows")]
+        let hint = "cua-driver.exe not found next to rcua.exe or in PATH. Reinstall the full rcua Windows bundle or run `irm https://cua.ai/driver/install.ps1 | iex`, then click Re-check.";
+        #[cfg(not(target_os = "windows"))]
+        let hint = "cua-driver binary not found next to rcua or in PATH. Install via `/bin/bash -c \"$(curl -fsSL https://cua.ai/driver/install.sh)\"` or set the binary path in Host Permissions.";
+
+        items.push(PermissionItem {
+            id: "cua_driver".into(),
+            name: "Cua Driver Sidecar (后台无抢鼠标引擎)".into(),
+            state: PermissionState::Denied,
+            source: "rcua-sidecar".into(),
+            hint: Some(hint.into()),
+        });
+        collect_native_permissions(&mut items, false);
     }
 
-    if !used_cua {
-        collect_native_permissions(&mut items);
-    }
-
-    let all_ready = items.iter().all(|i| {
-        matches!(
-            i.state,
-            PermissionState::Granted | PermissionState::NotRequired
-        )
-    });
+    let all_ready = cua_bin.is_some()
+        && items.iter().all(|i| {
+            matches!(
+                i.state,
+                PermissionState::Granted | PermissionState::NotRequired
+            )
+        });
 
     PermissionReport {
         platform: std::env::consts::OS.to_string(),
@@ -295,9 +379,10 @@ fn parse_cua_permissions_json(json: &serde_json::Value, items: &mut Vec<Permissi
     }
 }
 
-fn collect_native_permissions(items: &mut Vec<PermissionItem>) {
+fn collect_native_permissions(items: &mut Vec<PermissionItem>, cua_available: bool) {
     #[cfg(target_os = "macos")]
     {
+        let _ = cua_available;
         let ax_ok = macos_ax_is_trusted();
         let sc_ok = macos_screen_capture_preflight();
         items.push(PermissionItem {
@@ -312,7 +397,7 @@ fn collect_native_permissions(items: &mut Vec<PermissionItem>) {
             hint: if ax_ok {
                 None
             } else {
-                Some("System Settings -> Privacy & Security -> Accessibility: enable rcua".into())
+                Some("System Settings -> Privacy & Security -> Accessibility: enable rcua / cua-driver".into())
             },
         });
         items.push(PermissionItem {
@@ -327,7 +412,7 @@ fn collect_native_permissions(items: &mut Vec<PermissionItem>) {
             hint: if sc_ok {
                 None
             } else {
-                Some("System Settings -> Privacy & Security -> Screen & System Audio Recording: enable rcua".into())
+                Some("System Settings -> Privacy & Security -> Screen & System Audio Recording: enable rcua / cua-driver".into())
             },
         });
     }
@@ -338,15 +423,19 @@ fn collect_native_permissions(items: &mut Vec<PermissionItem>) {
             id: "interactive_session".into(),
             name: "Interactive Desktop Session (UI Automation)".into(),
             state: PermissionState::Granted,
-            source: "native-windows".into(),
-            hint: Some("Ensure rcua runs in your logged-in desktop session (not Session 0) and matches elevation if testing Admin apps.".into()),
+            source: if cua_available {
+                "cua-driver".into()
+            } else {
+                "native-windows".into()
+            },
+            hint: Some("Windows requires no extra TCC grant; ensure rcua runs in your interactive desktop session (not Session 0).".into()),
         });
     }
 
     #[cfg(target_os = "linux")]
     {
         let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
-        let state = if session_type == "x11" {
+        let state = if cua_available || session_type == "x11" {
             PermissionState::Granted
         } else {
             PermissionState::Unknown
@@ -355,12 +444,12 @@ fn collect_native_permissions(items: &mut Vec<PermissionItem>) {
             id: "display_session".into(),
             name: format!("Desktop Session ({session_type})"),
             state,
-            source: "native-linux".into(),
-            hint: if session_type == "wayland" {
-                Some("Wayland restricts raw input injection; prefer cua-driver or an X11/XWayland session for full GUI testing.".into())
+            source: if cua_available {
+                "cua-driver".into()
             } else {
-                None
+                "native-linux".into()
             },
+            hint: None,
         });
     }
 }

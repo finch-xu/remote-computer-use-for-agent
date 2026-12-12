@@ -45,7 +45,6 @@ import {
 import type {
   CommandPolicyMode,
   CrashSummaryResponse,
-  GuiDriverMode,
   GuiScopeMode,
   MonitorFrame,
   NodeConfig,
@@ -261,7 +260,13 @@ export default function App() {
           </div>
           <div className="flex items-center justify-between gap-2">
             <span>{t("app.driver")}</span>
-            <span className="truncate font-mono text-[11px] text-zinc-300">
+            <span
+              className={`truncate font-mono text-[11px] ${
+                info?.permissions.cua_driver_available === false
+                  ? "text-amber-400"
+                  : "text-emerald-300"
+              }`}
+            >
               {info?.active_gui_driver ?? "..."}
             </span>
           </div>
@@ -481,12 +486,16 @@ function DashboardView({ info, api }: { info: NodeInfo; api: RcuaApi }) {
             )}
             <div>
               <h2 className="text-sm font-semibold">{t("dashboard.permissionTitle")}</h2>
-              <p className="text-xs text-zinc-400">
+              <p
+                className={`text-xs ${
+                  info.permissions.cua_driver_available ? "text-zinc-400" : "text-amber-300"
+                }`}
+              >
                 {info.permissions.cua_driver_available
                   ? t("dashboard.cuaPowered", {
                       version: info.permissions.cua_driver_version ?? "detected",
                     })
-                  : t("dashboard.nativePowered")}
+                  : t("dashboard.cuaMissing")}
               </p>
             </div>
           </div>
@@ -1008,17 +1017,20 @@ function PolicyView({
           </div>
           <div>
             <label className="mb-1 block text-xs text-zinc-400">{t("policy.guiDriver")}</label>
-            <select
-              value={draft.gui_driver_mode}
+            <input
+              type="text"
+              value={draft.cua_driver_path ?? ""}
               onChange={(e) =>
-                setDraft({ ...draft, gui_driver_mode: e.target.value as GuiDriverMode })
+                setDraft({
+                  ...draft,
+                  gui_driver_mode: "cua_sidecar",
+                  cua_driver_path: e.target.value.trim() ? e.target.value : null,
+                })
               }
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
-            >
-              <option value="auto">{t("policy.driverAuto")}</option>
-              <option value="cua_sidecar">{t("policy.driverCua")}</option>
-              <option value="native_fallback">{t("policy.driverNative")}</option>
-            </select>
+              placeholder={t("policy.cuaPathPlaceholder")}
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600"
+            />
+            <p className="mt-1 text-[11px] text-zinc-500">{t("policy.cuaOnlyHint")}</p>
           </div>
         </div>
 

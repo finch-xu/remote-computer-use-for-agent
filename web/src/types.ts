@@ -1,4 +1,4 @@
-export type GuiDriverMode = "auto" | "cua_sidecar" | "native_fallback";
+export type GuiDriverMode = "cua_sidecar";
 export type CommandPolicyMode = "strict_build" | "standard_dev" | "unrestricted";
 export type GuiScopeMode = "managed_app_only" | "full_desktop";
 export type ScriptRuntime = "python" | "type_script" | "java_script";

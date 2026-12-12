@@ -69,7 +69,6 @@ impl AppState {
         let gui = GuiEngine::new(
             Arc::clone(&policy),
             processes.clone(),
-            cfg.gui_driver_mode,
             cfg.cua_driver_path.as_deref(),
         );
         let discovery = LanDiscovery::start(&cfg.node_name, cfg.listen_port);
@@ -146,6 +145,9 @@ impl AppState {
 
     pub fn collect_node_info(&self) -> NodeInfo {
         let cfg = self.config.read().clone();
+        if self.gui.driver_name().contains("not found") {
+            self.gui.reload(cfg.cua_driver_path.as_deref());
+        }
         let (toolchains, script_runtimes) = self.get_cached_host_probes();
         NodeInfo {
             node_name: cfg.node_name,
@@ -155,7 +157,7 @@ impl AppState {
             lan_addresses: detect_lan_addresses(),
             listen_port: cfg.listen_port,
             control_state: self.policy.control_state(),
-            active_gui_driver: self.gui.driver_name().to_string(),
+            active_gui_driver: self.gui.driver_name(),
             displays: detect_displays(),
             toolchains,
             script_runtimes,
@@ -177,6 +179,7 @@ impl AppState {
         }
         config::save_config(&next, &self.config_path)?;
         self.policy.update_policy(next.policy.clone());
+        self.gui.reload(next.cua_driver_path.as_deref());
         {
             let mut ka = self.keep_awake.write();
             if next.keep_awake_on_session && ka.is_none() {
@@ -437,6 +440,9 @@ async fn api_rotate_token(
 
 async fn api_permissions(State(state): State<AppState>) -> Json<Value> {
     let cua_path = state.config.read().cua_driver_path.clone();
+    if state.gui.driver_name().contains("not found") {
+        state.gui.reload(cua_path.as_deref());
+    }
     let report = tokio::task::spawn_blocking(move || check_permissions(cua_path.as_deref()))
         .await
         .unwrap_or_else(|_| check_permissions(None));

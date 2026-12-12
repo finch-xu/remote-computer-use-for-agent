@@ -19,6 +19,11 @@ on:
         required: false
         default: false
         type: boolean
+      cua_driver_version:
+        description: "Pin cua-driver-rs version (e.g. 0.73.7). Leave empty to auto-fetch latest stable."
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -73,6 +78,87 @@ jobs:
           pnpm --dir web install --frozen-lockfile
           pnpm --dir web build
 
+      - name: Download MIT cua-driver.exe sidecar (Windows x64)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+
+          $pinned = "${{ inputs.cua_driver_version }}".Trim().TrimStart("v")
+          $version = $pinned
+          $tag = ""
+
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            try {
+              $headers = @{ "User-Agent" = "rcua-release-ci" }
+              if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $env:GH_TOKEN" }
+              $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/trycua/cua/releases?per_page=100" -Headers $headers
+              $stable = $releases | Where-Object {
+                -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^cua-driver-rs-v([0-9]+\.[0-9]+\.[0-9]+)$'
+              } | Select-Object -First 1
+              if ($stable) {
+                $tag = $stable.tag_name
+                $version = $tag -replace '^cua-driver-rs-v', ''
+              }
+            } catch {
+              Write-Warning "Failed to query latest cua-driver release via API: $_"
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            $version = "0.73.7"
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "cua-driver-rs-v$version"
+          }
+
+          Write-Host "Bundling cua-driver sidecar: $tag (version $version)"
+          $workDir = Join-Path $env:RUNNER_TEMP "cua-driver-download"
+          New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+
+          $assetName = "cua-driver-rs-$version-windows-x86_64-binary.zip"
+          $zipPath = Join-Path $workDir $assetName
+          $downloadUrl = "https://github.com/trycua/cua/releases/download/$tag/$assetName"
+          Write-Host "Downloading $downloadUrl"
+          Invoke-WebRequest -Uri $downloadUrl -OutFile $zipPath
+
+          # Verify SHA256 against release SHA256SUMS when available
+          $sumsUrl = "https://github.com/trycua/cua/releases/download/$tag/SHA256SUMS"
+          $sumsText = $null
+          try {
+            $sumsText = (Invoke-WebRequest -Uri $sumsUrl).Content
+          } catch {
+            Write-Warning "Could not download SHA256SUMS (skipping checksum verification): $_"
+          }
+          if ($sumsText) {
+            $matchLine = ($sumsText -split "`n") | Where-Object { $_.Trim() -match ([regex]::Escape($assetName) + '$') } | Select-Object -First 1
+            if ($matchLine) {
+              $expectedHash = ($matchLine.Trim() -split '\s+')[0].ToLowerInvariant()
+              $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualHash -ne $expectedHash) {
+                throw "SHA256 mismatch for $assetName: expected $expectedHash, got $actualHash"
+              }
+              Write-Host "Verified SHA256 for $assetName ($actualHash)"
+            }
+          }
+
+          $extractDir = Join-Path $workDir "extracted"
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $cuaExe = Get-ChildItem -Path $extractDir -Recurse -Filter "cua-driver.exe" | Select-Object -First 1
+          if (-not $cuaExe) {
+            throw "cua-driver.exe not found inside $assetName"
+          }
+
+          $sidecarDir = "apps/rcua-desktop/src-tauri/binaries"
+          New-Item -ItemType Directory -Force -Path $sidecarDir | Out-Null
+          $sidecarTarget = Join-Path $sidecarDir "cua-driver-x86_64-pc-windows-msvc.exe"
+          Copy-Item -Path $cuaExe.FullName -Destination $sidecarTarget -Force
+
+          Write-Host "Staged Tauri sidecar: $sidecarTarget ($((Get-Item $sidecarTarget).Length) bytes)"
+          & $sidecarTarget --version
+
       - name: Build Windows x64 CLI (rcua.exe)
         shell: pwsh
         run: |
@@ -82,7 +168,10 @@ jobs:
         shell: pwsh
         working-directory: apps/rcua-desktop/src-tauri
         run: |
-          npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles msi,nsis
+          npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles msi,nsis --config tauri.cua-sidecar.conf.json
+          if (-not (Test-Path "../../../target/x86_64-pc-windows-msvc/release/cua-driver.exe")) {
+            throw "Expected bundled sidecar target/x86_64-pc-windows-msvc/release/cua-driver.exe is missing!"
+          }
 
       - name: Collect Windows x64 release artifacts
         shell: pwsh
@@ -90,10 +179,11 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
 
-          # Package standalone CLI binary
+          # Package standalone CLI binary + bundled cua-driver.exe sidecar
           $cliStage = "release-assets/cli-stage"
           New-Item -ItemType Directory -Force -Path $cliStage | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/rcua.exe" "$cliStage/rcua.exe"
+          Copy-Item "apps/rcua-desktop/src-tauri/binaries/cua-driver-x86_64-pc-windows-msvc.exe" "$cliStage/cua-driver.exe"
           Copy-Item "README.md" "$cliStage/README.md"
           Copy-Item "LICENSE" "$cliStage/LICENSE"
           Compress-Archive -Path "$cliStage/*" -DestinationPath "release-assets/rcua-cli-$tag-windows-x64.zip" -Force

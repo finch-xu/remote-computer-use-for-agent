@@ -1,32 +1,53 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use base64::Engine;
-use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use image::{imageops::FilterType, DynamicImage, ImageFormat, Rgba, RgbaImage};
 use parking_lot::RwLock;
-use rcua_platform::{new_hidden_command, resolve_cua_driver_binary};
+use rcua_platform::resolve_cua_driver_binary;
 use rcua_policy::PolicyEngine;
 use rcua_process::ProcessManager;
 use rcua_protocol::{
-    GuiActAndObserveRequest, GuiActAndObserveResult, GuiAction, GuiDriverMode, GuiObserveRequest,
+    GuiActAndObserveRequest, GuiActAndObserveResult, GuiAction, GuiObserveRequest,
     GuiObserveResult, GuiWaitCondition, GuiWaitRequest, GuiWaitResult, WindowBounds, WindowInfo,
 };
+use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::sync::Mutex as AsyncMutex;
 
 const FLIGHT_RECORDER_MAX_FRAMES: usize = 6;
+const CUA_SESSION_NAME: &str = "rcua";
+const CUA_MCP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const A11Y_TREE_MAX_BYTES: usize = 12_000;
+
+pub struct RawObservation {
+    pub image: Option<RgbaImage>,
+    pub a11y_tree: Option<String>,
+    pub window: Option<WindowInfo>,
+}
 
 #[async_trait]
 pub trait GuiDriver: Send + Sync {
     fn name(&self) -> &str;
     async fn list_windows(&self, filter_pid: Option<u32>) -> Result<Vec<WindowInfo>>;
+    async fn observe_raw(
+        &self,
+        window: Option<&WindowInfo>,
+        include_screenshot: bool,
+        include_a11y: bool,
+        max_dimension: u32,
+    ) -> Result<RawObservation>;
     async fn capture_rgba(
         &self,
         window: Option<&WindowInfo>,
+        max_dimension: u32,
     ) -> Result<(RgbaImage, Option<WindowInfo>)>;
     async fn accessibility_tree(&self, window: Option<&WindowInfo>) -> Result<Option<String>>;
     async fn perform_action(
@@ -36,125 +57,504 @@ pub trait GuiDriver: Send + Sync {
     ) -> Result<Option<(i32, i32)>>;
 }
 
-/// Native Rust driver powered by `xcap` (window/screen capture) + `enigo` (input injection).
-/// Zero external binaries required; works immediately on macOS, Windows, and Linux X11.
-#[derive(Default)]
-pub struct NativeFallbackDriver;
+/// Placeholder driver used when `cua-driver` binary is not installed/bundled.
+/// Never falls back to physical mouse-stealing input (`enigo`); always surfaces an actionable error.
+pub struct UnavailableCuaDriver {
+    reason: String,
+}
 
-impl NativeFallbackDriver {
-    pub fn new() -> Self {
-        Self
+impl UnavailableCuaDriver {
+    pub fn new(configured_path: Option<&str>) -> Self {
+        let detail = match configured_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(path) => format!(
+                "Configured cua-driver binary was not found at '{path}'. Verify the path in Host Permissions or leave it empty to auto-detect the bundled sidecar."
+            ),
+            None => {
+                #[cfg(windows)]
+                {
+                    "cua-driver.exe was not found next to rcua.exe, in %LOCALAPPDATA%\\Programs\\Cua\\cua-driver\\bin, or in PATH. Reinstall the full rcua Windows bundle or install cua-driver via `irm https://cua.ai/driver/install.ps1 | iex`.".to_string()
+                }
+                #[cfg(not(windows))]
+                {
+                    "cua-driver binary was not found next to rcua or in PATH. Install cua-driver via `/bin/bash -c \"$(curl -fsSL https://cua.ai/driver/install.sh)\"` or set its path in Host Permissions.".to_string()
+                }
+            }
+        };
+        Self { reason: detail }
+    }
+
+    fn err(&self) -> anyhow::Error {
+        anyhow!("cua-driver unavailable (background CUA mode only): {}", self.reason)
     }
 }
 
 #[async_trait]
-impl GuiDriver for NativeFallbackDriver {
+impl GuiDriver for UnavailableCuaDriver {
     fn name(&self) -> &str {
-        "native-rust (xcap+enigo)"
+        "cua-driver (not found)"
     }
 
-    async fn list_windows(&self, filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
-        tokio::task::spawn_blocking(move || native_list_windows(filter_pid)).await?
+    async fn list_windows(&self, _filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
+        Err(self.err())
+    }
+
+    async fn observe_raw(
+        &self,
+        _window: Option<&WindowInfo>,
+        _include_screenshot: bool,
+        _include_a11y: bool,
+        _max_dimension: u32,
+    ) -> Result<RawObservation> {
+        Err(self.err())
     }
 
     async fn capture_rgba(
         &self,
-        window: Option<&WindowInfo>,
+        _window: Option<&WindowInfo>,
+        _max_dimension: u32,
     ) -> Result<(RgbaImage, Option<WindowInfo>)> {
-        let target = window.cloned();
-        tokio::task::spawn_blocking(move || native_capture_rgba(target.as_ref())).await?
+        Err(self.err())
     }
 
     async fn accessibility_tree(&self, _window: Option<&WindowInfo>) -> Result<Option<String>> {
-        Ok(Some(
-            "[native-fallback] Install or bundle `cua-driver` (MIT) to enable full OS Accessibility Tree inspection (AX/UIA/AT-SPI)."
-                .into(),
-        ))
+        Err(self.err())
     }
 
     async fn perform_action(
         &self,
-        action: &GuiAction,
-        window: Option<&WindowInfo>,
+        _action: &GuiAction,
+        _window: Option<&WindowInfo>,
     ) -> Result<Option<(i32, i32)>> {
-        let action = action.clone();
-        let target = window.cloned();
-        tokio::task::spawn_blocking(move || native_perform_action(&action, target.as_ref()))
-            .await?
+        Err(self.err())
     }
 }
 
-/// Adapter delegating Accessibility Tree, `ClickA11y`, and background desktop actions to
-/// `trycua/cua`'s MIT-licensed `cua-driver` binary (managed as a Tauri Sidecar or system binary),
-/// while reusing fast window-scoped capture for visual diffing and live monitoring.
-pub struct CuaDriverAdapter {
+struct CuaMcpSession {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl CuaMcpSession {
+    async fn spawn_and_initialize(binary: &PathBuf, next_id: &AtomicU64) -> Result<Self> {
+        let mut cmd = tokio::process::Command::new(binary);
+        cmd.arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(rcua_platform::CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| anyhow!("failed to spawn cua-driver mcp ({}): {e}", binary.display()))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("failed to capture cua-driver stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("failed to capture cua-driver stdout"))?;
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::debug!(target: "cua_driver", "{line}");
+                }
+            });
+        }
+
+        let mut session = Self {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        };
+
+        let init_id = next_id.fetch_add(1, Ordering::Relaxed);
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": init_id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "rcua",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        });
+        session.send_json(&init_req).await?;
+        let init_resp = session.read_response_for_id(init_id).await?;
+        if let Some(err) = init_resp.get("error") {
+            return Err(anyhow!("cua-driver MCP initialize failed: {err}"));
+        }
+
+        // Send standard MCP initialized notification (no response expected).
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        });
+        let _ = session.send_json(&notif).await;
+        tracing::info!("Initialized persistent cua-driver MCP sidecar: {}", binary.display());
+        Ok(session)
+    }
+
+    async fn send_json(&mut self, msg: &Value) -> Result<()> {
+        let mut line = serde_json::to_string(msg)?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| anyhow!("failed writing to cua-driver stdin: {e}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| anyhow!("failed flushing cua-driver stdin: {e}"))?;
+        Ok(())
+    }
+
+    async fn read_response_for_id(&mut self, expected_id: u64) -> Result<Value> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = self
+                .stdout
+                .read_line(&mut line)
+                .await
+                .map_err(|e| anyhow!("failed reading from cua-driver stdout: {e}"))?;
+            if n == 0 {
+                let status = self.child.try_wait().ok().flatten();
+                return Err(anyhow!(
+                    "cua-driver MCP sidecar closed stdout unexpectedly (status: {status:?})"
+                ));
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::debug!("ignoring non-JSON line from cua-driver stdout: {err}");
+                    continue;
+                }
+            };
+            if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                return Ok(val);
+            }
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        let _ = self.child.kill().await;
+    }
+}
+
+/// Persistent stdio JSON-RPC 2.0 client talking to `cua-driver mcp`.
+/// Keeping a single child process alive preserves `element_token` snapshots, session state,
+/// and the background agent cursor overlay while avoiding per-call process spawn overhead.
+struct CuaMcpClient {
     binary: PathBuf,
-    fallback: NativeFallbackDriver,
+    next_id: AtomicU64,
+    session: AsyncMutex<Option<CuaMcpSession>>,
+}
+
+impl CuaMcpClient {
+    fn new(binary: PathBuf) -> Self {
+        Self {
+            binary,
+            next_id: AtomicU64::new(1),
+            session: AsyncMutex::new(None),
+        }
+    }
+
+    async fn call_tool(&self, tool: &str, arguments: Value) -> Result<Value> {
+        let mut guard = self.session.lock().await;
+
+        for attempt in 0..2 {
+            if guard.is_none() {
+                let spawned = tokio::time::timeout(
+                    CUA_MCP_CALL_TIMEOUT,
+                    CuaMcpSession::spawn_and_initialize(&self.binary, &self.next_id),
+                )
+                .await
+                .map_err(|_| anyhow!("timed out starting cua-driver mcp sidecar"))??;
+                *guard = Some(spawned);
+            }
+
+            let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "arguments": arguments
+                }
+            });
+
+            let session = guard.as_mut().expect("session initialized");
+            let call_res = tokio::time::timeout(CUA_MCP_CALL_TIMEOUT, async {
+                session.send_json(&req).await?;
+                session.read_response_for_id(req_id).await
+            })
+            .await;
+
+            match call_res {
+                Ok(Ok(resp)) => {
+                    if let Some(err) = resp.get("error") {
+                        return Err(anyhow!("cua-driver MCP error calling '{tool}': {err}"));
+                    }
+                    let result = resp.get("result").cloned().unwrap_or(Value::Null);
+                    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                        let msg = extract_text_content(&result)
+                            .unwrap_or_else(|| result.to_string());
+                        return Err(anyhow!("cua-driver '{tool}' failed: {msg}"));
+                    }
+                    return Ok(result);
+                }
+                Ok(Err(err)) => {
+                    if let Some(mut dead) = guard.take() {
+                        dead.shutdown().await;
+                    }
+                    if attempt == 0 {
+                        tracing::warn!(
+                            "cua-driver MCP transport error on '{tool}', respawning sidecar once: {err}"
+                        );
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(_) => {
+                    if let Some(mut hung) = guard.take() {
+                        hung.shutdown().await;
+                    }
+                    return Err(anyhow!(
+                        "cua-driver '{tool}' timed out after {}s",
+                        CUA_MCP_CALL_TIMEOUT.as_secs()
+                    ));
+                }
+            }
+        }
+
+        Err(anyhow!("cua-driver '{tool}' failed after respawn retry"))
+    }
+}
+
+/// Pure `cua-driver` GUI backend speaking MCP over stdio.
+/// All window listing, observation (screenshot + accessibility tree), and background input
+/// actions route exclusively through `trycua/cua`'s MIT-licensed `cua-driver` without stealing
+/// the physical mouse cursor.
+pub struct CuaDriverAdapter {
+    client: CuaMcpClient,
     policy: Arc<PolicyEngine>,
+    display_name: String,
 }
 
 impl CuaDriverAdapter {
     pub fn new(binary: PathBuf, policy: Arc<PolicyEngine>) -> Self {
+        let display_name = "cua-driver (background)".to_string();
         Self {
-            binary,
-            fallback: NativeFallbackDriver::new(),
+            client: CuaMcpClient::new(binary),
             policy,
+            display_name,
         }
     }
 
-    /// Persist the current policy-derived bounded capability manifest for `cua-driver`.
+    /// Persist the current policy-derived bounded capability manifest for inspection/auditing.
     pub fn write_capability_manifest(&self) -> Result<PathBuf> {
         let yaml = self.policy.generate_cua_capability_manifest();
         let path = std::env::temp_dir().join("rcua-cua-capability-manifest.yaml");
         std::fs::write(&path, yaml)?;
         Ok(path)
     }
+
+    async fn call_observe_raw(
+        &self,
+        window: Option<&WindowInfo>,
+        include_screenshot: bool,
+        include_a11y: bool,
+        max_dimension: u32,
+    ) -> Result<RawObservation> {
+        if let Some(win) = window {
+            let wid = parse_window_id(&win.window_id)?;
+            let mut args = json!({
+                "session": CUA_SESSION_NAME,
+                "pid": win.pid,
+                "window_id": wid,
+                "include_accessibility_tree": include_a11y,
+            });
+            if max_dimension > 0 {
+                args["max_image_dimension"] = json!(max_dimension);
+            }
+            let result = self.client.call_tool("get_window_state", args).await?;
+            let image = if include_screenshot {
+                extract_image_rgba(&result)?
+            } else {
+                None
+            };
+            let a11y_tree = if include_a11y {
+                extract_text_content(&result).map(|t| truncate_utf8(&t, A11Y_TREE_MAX_BYTES))
+            } else {
+                None
+            };
+            return Ok(RawObservation {
+                image,
+                a11y_tree,
+                window: Some(win.clone()),
+            });
+        }
+
+        let image = if include_screenshot {
+            let mut args = json!({
+                "session": CUA_SESSION_NAME,
+            });
+            if max_dimension > 0 {
+                args["max_image_dimension"] = json!(max_dimension);
+            }
+            let result = self.client.call_tool("get_desktop_state", args).await?;
+            extract_image_rgba(&result)?
+        } else {
+            None
+        };
+
+        Ok(RawObservation {
+            image,
+            a11y_tree: None,
+            window: None,
+        })
+    }
 }
 
 #[async_trait]
 impl GuiDriver for CuaDriverAdapter {
     fn name(&self) -> &str {
-        "cua-driver (MIT sidecar)"
+        &self.display_name
     }
 
     async fn list_windows(&self, filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
-        self.fallback.list_windows(filter_pid).await
+        let mut args = json!({});
+        if let Some(pid) = filter_pid {
+            args["pid"] = json!(pid);
+        }
+        let result = self.client.call_tool("list_windows", args).await?;
+        let records = result
+            .get("structuredContent")
+            .and_then(|s| s.get("windows"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let max_z = records
+            .iter()
+            .filter_map(|r| r.get("z_index").and_then(Value::as_i64))
+            .max();
+
+        let mut out = Vec::with_capacity(records.len());
+        for r in records {
+            let wid = match r.get("window_id") {
+                Some(Value::Number(n)) => n.to_string(),
+                Some(Value::String(s)) => s.clone(),
+                _ => continue,
+            };
+            let pid = r.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let bounds = r.get("bounds");
+            let x = bounds
+                .and_then(|b| b.get("x"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .round() as i32;
+            let y = bounds
+                .and_then(|b| b.get("y"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .round() as i32;
+            let width = bounds
+                .and_then(|b| b.get("width"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .max(0.0)
+                .round() as u32;
+            let height = bounds
+                .and_then(|b| b.get("height"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .max(0.0)
+                .round() as u32;
+            if width < 20 || height < 20 {
+                continue;
+            }
+            let z = r.get("z_index").and_then(Value::as_i64);
+            let is_minimized = r
+                .get("minimized")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| !r.get("is_on_screen").and_then(Value::as_bool).unwrap_or(true));
+
+            out.push(WindowInfo {
+                window_id: wid,
+                pid,
+                app_name: r
+                    .get("app_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                title: r
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                bounds: WindowBounds {
+                    x,
+                    y,
+                    width,
+                    height,
+                    scale_factor: 1.0,
+                },
+                is_focused: max_z.is_some() && z == max_z && !is_minimized,
+                is_minimized,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn observe_raw(
+        &self,
+        window: Option<&WindowInfo>,
+        include_screenshot: bool,
+        include_a11y: bool,
+        max_dimension: u32,
+    ) -> Result<RawObservation> {
+        self.call_observe_raw(window, include_screenshot, include_a11y, max_dimension)
+            .await
     }
 
     async fn capture_rgba(
         &self,
         window: Option<&WindowInfo>,
+        max_dimension: u32,
     ) -> Result<(RgbaImage, Option<WindowInfo>)> {
-        self.fallback.capture_rgba(window).await
+        let obs = self
+            .call_observe_raw(window, true, false, max_dimension)
+            .await?;
+        let img = obs
+            .image
+            .ok_or_else(|| anyhow!("cua-driver did not return an image frame"))?;
+        Ok((img, obs.window))
     }
 
     async fn accessibility_tree(&self, window: Option<&WindowInfo>) -> Result<Option<String>> {
-        let bin = self.binary.clone();
-        let target_title = window.map(|w| w.title.clone());
-        let output = tokio::task::spawn_blocking(move || {
-            let mut cmd = new_hidden_command(&bin);
-            cmd.args(["tree", "--json"]).stdin(Stdio::null());
-            if let Some(title) = target_title {
-                if !title.is_empty() {
-                    cmd.args(["--window", &title]);
-                }
-            }
-            cmd.output()
-        })
-        .await??;
-
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !text.is_empty() {
-                let capped = if text.len() > 12_000 {
-                    format!("{}...[truncated]", &text[..12_000])
-                } else {
-                    text
-                };
-                return Ok(Some(capped));
-            }
+        if window.is_none() {
+            return Ok(None);
         }
-        Ok(None)
+        let obs = self.call_observe_raw(window, false, true, 0).await?;
+        Ok(obs.a11y_tree)
     }
 
     async fn perform_action(
@@ -162,37 +562,250 @@ impl GuiDriver for CuaDriverAdapter {
         action: &GuiAction,
         window: Option<&WindowInfo>,
     ) -> Result<Option<(i32, i32)>> {
-        if let GuiAction::ClickA11y { a11y_id } = action {
-            let _ = self.write_capability_manifest();
-            let bin = self.binary.clone();
-            let id = a11y_id.clone();
-            let out = tokio::task::spawn_blocking(move || {
-                new_hidden_command(&bin)
-                    .args(["click", "--id", &id])
-                    .stdin(Stdio::null())
-                    .output()
-            })
-            .await??;
-            if out.status.success() {
-                return Ok(None);
+        let _ = self.write_capability_manifest();
+
+        match action {
+            GuiAction::ClickA11y { a11y_id } => {
+                let args = json!({
+                    "session": CUA_SESSION_NAME,
+                    "element_token": a11y_id,
+                    "delivery_mode": "background"
+                });
+                self.client.call_tool("click", args).await?;
+                Ok(None)
             }
-            return Err(anyhow!(
-                "cua-driver click --id {} failed: {}",
-                a11y_id,
-                String::from_utf8_lossy(&out.stderr)
-            ));
+            GuiAction::Click {
+                x,
+                y,
+                button,
+                double,
+            } => {
+                let btn = normalize_mouse_button(button);
+                if let Some(win) = window {
+                    let wid = parse_window_id(&win.window_id)?;
+                    if *double && btn == "left" {
+                        let args = json!({
+                            "session": CUA_SESSION_NAME,
+                            "pid": win.pid,
+                            "window_id": wid,
+                            "x": *x,
+                            "y": *y,
+                            "delivery_mode": "background"
+                        });
+                        self.client.call_tool("double_click", args).await?;
+                    } else if btn == "right" && !*double {
+                        let args = json!({
+                            "session": CUA_SESSION_NAME,
+                            "pid": win.pid,
+                            "window_id": wid,
+                            "x": *x,
+                            "y": *y,
+                            "delivery_mode": "background"
+                        });
+                        self.client.call_tool("right_click", args).await?;
+                    } else {
+                        let args = json!({
+                            "session": CUA_SESSION_NAME,
+                            "pid": win.pid,
+                            "window_id": wid,
+                            "x": *x,
+                            "y": *y,
+                            "button": btn,
+                            "count": if *double { 2 } else { 1 },
+                            "delivery_mode": "background"
+                        });
+                        self.client.call_tool("click", args).await?;
+                    }
+                    Ok(Some((win.bounds.x + *x, win.bounds.y + *y)))
+                } else {
+                    let args = json!({
+                        "session": CUA_SESSION_NAME,
+                        "scope": "desktop",
+                        "x": *x,
+                        "y": *y,
+                        "button": btn,
+                        "count": if *double { 2 } else { 1 }
+                    });
+                    self.client.call_tool("click", args).await?;
+                    Ok(Some((*x, *y)))
+                }
+            }
+            GuiAction::Move { x, y } => {
+                // Always move only the synthetic agent cursor overlay (scope: "window") so we never steal the real mouse.
+                let (sx, sy) = match window {
+                    Some(win) => (win.bounds.x + *x, win.bounds.y + *y),
+                    None => (*x, *y),
+                };
+                let args = json!({
+                    "session": CUA_SESSION_NAME,
+                    "scope": "window",
+                    "x": sx,
+                    "y": sy
+                });
+                self.client.call_tool("move_cursor", args).await?;
+                Ok(Some((sx, sy)))
+            }
+            GuiAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => {
+                if let Some(win) = window {
+                    let wid = parse_window_id(&win.window_id)?;
+                    let args = json!({
+                        "session": CUA_SESSION_NAME,
+                        "pid": win.pid,
+                        "window_id": wid,
+                        "from_x": *from_x,
+                        "from_y": *from_y,
+                        "to_x": *to_x,
+                        "to_y": *to_y,
+                        "delivery_mode": "background"
+                    });
+                    self.client.call_tool("drag", args).await?;
+                    Ok(Some((win.bounds.x + *to_x, win.bounds.y + *to_y)))
+                } else {
+                    let args = json!({
+                        "session": CUA_SESSION_NAME,
+                        "scope": "desktop",
+                        "from_x": *from_x,
+                        "from_y": *from_y,
+                        "to_x": *to_x,
+                        "to_y": *to_y
+                    });
+                    self.client.call_tool("drag", args).await?;
+                    Ok(Some((*to_x, *to_y)))
+                }
+            }
+            GuiAction::TypeText { text } => {
+                if let Some(win) = window {
+                    let wid = parse_window_id(&win.window_id)?;
+                    let args = json!({
+                        "session": CUA_SESSION_NAME,
+                        "pid": win.pid,
+                        "window_id": wid,
+                        "text": text,
+                        "delivery_mode": "background"
+                    });
+                    self.client.call_tool("type_text", args).await?;
+                } else {
+                    let args = json!({
+                        "session": CUA_SESSION_NAME,
+                        "scope": "desktop",
+                        "text": text
+                    });
+                    self.client.call_tool("type_text", args).await?;
+                }
+                Ok(None)
+            }
+            GuiAction::Hotkey { keys } => {
+                let normalized: Vec<String> = keys
+                    .iter()
+                    .map(|k| normalize_cua_key(k))
+                    .filter(|k| !k.is_empty())
+                    .collect();
+                if normalized.is_empty() {
+                    return Err(anyhow!("no valid keys in hotkey: {keys:?}"));
+                }
+                if normalized.len() == 1 {
+                    let key = &normalized[0];
+                    let args = if let Some(win) = window {
+                        let wid = parse_window_id(&win.window_id)?;
+                        json!({
+                            "session": CUA_SESSION_NAME,
+                            "pid": win.pid,
+                            "window_id": wid,
+                            "key": key,
+                            "delivery_mode": "background"
+                        })
+                    } else {
+                        json!({
+                            "session": CUA_SESSION_NAME,
+                            "scope": "desktop",
+                            "key": key
+                        })
+                    };
+                    self.client.call_tool("press_key", args).await?;
+                } else {
+                    let args = if let Some(win) = window {
+                        let wid = parse_window_id(&win.window_id)?;
+                        json!({
+                            "session": CUA_SESSION_NAME,
+                            "pid": win.pid,
+                            "window_id": wid,
+                            "keys": normalized,
+                            "delivery_mode": "background"
+                        })
+                    } else {
+                        json!({
+                            "session": CUA_SESSION_NAME,
+                            "scope": "desktop",
+                            "keys": normalized
+                        })
+                    };
+                    self.client.call_tool("hotkey", args).await?;
+                }
+                Ok(None)
+            }
+            GuiAction::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                let mut steps: Vec<(&str, u32)> = Vec::new();
+                if *delta_y != 0 {
+                    let dir = if *delta_y > 0 { "down" } else { "up" };
+                    steps.push((dir, delta_y.unsigned_abs().clamp(1, 50)));
+                }
+                if *delta_x != 0 {
+                    let dir = if *delta_x > 0 { "right" } else { "left" };
+                    steps.push((dir, delta_x.unsigned_abs().clamp(1, 50)));
+                }
+                for (direction, amount) in steps {
+                    let args = if let Some(win) = window {
+                        let wid = parse_window_id(&win.window_id)?;
+                        json!({
+                            "session": CUA_SESSION_NAME,
+                            "pid": win.pid,
+                            "window_id": wid,
+                            "direction": direction,
+                            "by": "line",
+                            "amount": amount,
+                            "delivery_mode": "background"
+                        })
+                    } else {
+                        json!({
+                            "session": CUA_SESSION_NAME,
+                            "scope": "desktop",
+                            "x": *x,
+                            "y": *y,
+                            "direction": direction,
+                            "by": "line",
+                            "amount": amount
+                        })
+                    };
+                    self.client.call_tool("scroll", args).await?;
+                }
+                let pt = match window {
+                    Some(win) => (win.bounds.x + *x, win.bounds.y + *y),
+                    None => (*x, *y),
+                };
+                Ok(Some(pt))
+            }
+            GuiAction::WaitMs { .. } => Ok(None),
         }
-        self.fallback.perform_action(action, window).await
     }
 }
 
 /// High-level GUI orchestrator combining PolicyEngine, ProcessManager, Flight Recorder,
-/// and pluggable GuiDriver.
+/// and the hot-reloadable `cua-driver` background engine.
 #[derive(Clone)]
 pub struct GuiEngine {
     policy: Arc<PolicyEngine>,
     processes: ProcessManager,
-    driver: Arc<dyn GuiDriver>,
+    driver: Arc<RwLock<Arc<dyn GuiDriver>>>,
     flight_frames: Arc<RwLock<VecDeque<RgbaImage>>>,
 }
 
@@ -200,28 +813,27 @@ impl GuiEngine {
     pub fn new(
         policy: Arc<PolicyEngine>,
         processes: ProcessManager,
-        mode: GuiDriverMode,
         configured_cua_path: Option<&str>,
     ) -> Self {
-        let cua_bin = resolve_cua_driver_binary(configured_cua_path);
-        let driver: Arc<dyn GuiDriver> = match mode {
-            GuiDriverMode::NativeFallback => Arc::new(NativeFallbackDriver::new()),
-            GuiDriverMode::CuaSidecar | GuiDriverMode::Auto => {
-                if let Some(bin) = cua_bin {
-                    Arc::new(CuaDriverAdapter::new(bin, Arc::clone(&policy)))
-                } else {
-                    Arc::new(NativeFallbackDriver::new())
-                }
-            }
-        };
+        let driver = build_cua_driver(Arc::clone(&policy), configured_cua_path);
         Self {
             policy,
             processes,
-            driver,
+            driver: Arc::new(RwLock::new(driver)),
             flight_frames: Arc::new(RwLock::new(VecDeque::with_capacity(
                 FLIGHT_RECORDER_MAX_FRAMES,
             ))),
         }
+    }
+
+    /// Hot-reload the `cua-driver` backend (for example after updating `cua_driver_path` or installing the binary).
+    pub fn reload(&self, configured_cua_path: Option<&str>) {
+        let next = build_cua_driver(Arc::clone(&self.policy), configured_cua_path);
+        *self.driver.write() = next;
+    }
+
+    fn current_driver(&self) -> Arc<dyn GuiDriver> {
+        Arc::clone(&self.driver.read())
     }
 
     fn record_flight_frame(&self, img: &RgbaImage) {
@@ -268,6 +880,7 @@ impl GuiEngine {
 
     pub async fn wait_for(&self, req: GuiWaitRequest) -> Result<GuiWaitResult> {
         self.policy.ensure_active()?;
+        let driver = self.current_driver();
         let started = Instant::now();
         let deadline = started + Duration::from_millis(req.timeout_ms.clamp(200, 30_000));
         let mut prev_img: Option<RgbaImage> = None;
@@ -293,7 +906,7 @@ impl GuiEngine {
                     let win = self
                         .resolve_target_window(req.app_id.as_deref(), req.window_id.as_deref())
                         .await?;
-                    if let Ok((img, resolved)) = self.driver.capture_rgba(win.as_ref()).await {
+                    if let Ok((img, resolved)) = driver.capture_rgba(win.as_ref(), 1280).await {
                         if let Some(prev) = &prev_img {
                             if compute_visual_diff_ratio(prev, &img) < 0.001 {
                                 stable_streak += 1;
@@ -318,7 +931,7 @@ impl GuiEngine {
                     let win = self
                         .resolve_target_window(req.app_id.as_deref(), req.window_id.as_deref())
                         .await?;
-                    if let Ok(Some(tree)) = self.driver.accessibility_tree(win.as_ref()).await {
+                    if let Ok(Some(tree)) = driver.accessibility_tree(win.as_ref()).await {
                         if !needle.is_empty() && tree.to_lowercase().contains(&needle) {
                             return Ok(GuiWaitResult {
                                 satisfied: true,
@@ -341,8 +954,8 @@ impl GuiEngine {
         })
     }
 
-    pub fn driver_name(&self) -> &str {
-        self.driver.name()
+    pub fn driver_name(&self) -> String {
+        self.current_driver().name().to_string()
     }
 
     pub async fn list_windows(&self, app_id: Option<&str>) -> Result<Vec<WindowInfo>> {
@@ -350,41 +963,45 @@ impl GuiEngine {
         let filter_pid = app_id
             .and_then(|id| self.processes.get_process(id))
             .map(|p| p.pid);
-        self.driver.list_windows(filter_pid).await
+        self.current_driver().list_windows(filter_pid).await
     }
 
     pub async fn observe(&self, req: GuiObserveRequest) -> Result<GuiObserveResult> {
         self.policy.ensure_active()?;
+        let driver = self.current_driver();
         let target_window = self
             .resolve_target_window(req.app_id.as_deref(), req.window_id.as_deref())
             .await?;
 
-        let (screenshot_mime, screenshot_b64, resolved_win) = if req.include_screenshot {
-            match self.driver.capture_rgba(target_window.as_ref()).await {
-                Ok((mut img, win)) => {
-                    self.record_flight_frame(&img);
-                    if req.coordinate_grid {
-                        draw_coordinate_grid(&mut img, win.as_ref().map(|w| w.bounds.scale_factor).unwrap_or(1.0));
-                    }
-                    let (mime, b64) = encode_compact_image(&img, req.max_width)?;
-                    (Some(mime), Some(b64), win.or(target_window))
+        let raw = driver
+            .observe_raw(
+                target_window.as_ref(),
+                req.include_screenshot,
+                req.include_a11y,
+                req.max_width,
+            )
+            .await?;
+
+        let resolved_win = raw.window.or(target_window);
+        let (screenshot_mime, screenshot_b64) = if req.include_screenshot {
+            if let Some(mut img) = raw.image {
+                self.record_flight_frame(&img);
+                if req.coordinate_grid {
+                    draw_coordinate_grid(
+                        &mut img,
+                        resolved_win
+                            .as_ref()
+                            .map(|w| w.bounds.scale_factor)
+                            .unwrap_or(1.0),
+                    );
                 }
-                Err(err) => {
-                    tracing::warn!("capture failed: {err}");
-                    (None, None, target_window)
-                }
+                let (mime, b64) = encode_compact_image(&img, req.max_width)?;
+                (Some(mime), Some(b64))
+            } else {
+                (None, None)
             }
         } else {
-            (None, None, target_window)
-        };
-
-        let a11y_tree_compact = if req.include_a11y {
-            self.driver
-                .accessibility_tree(resolved_win.as_ref())
-                .await
-                .unwrap_or(None)
-        } else {
-            None
+            (None, None)
         };
 
         let (app_alive, logs_delta, panic_summary) = match req.app_id.as_deref() {
@@ -393,24 +1010,25 @@ impl GuiEngine {
         };
 
         Ok(GuiObserveResult {
-            driver: self.driver.name().to_string(),
+            driver: driver.name().to_string(),
             app_alive,
             window: resolved_win,
             screenshot_mime,
             screenshot_b64,
-            a11y_tree_compact,
+            a11y_tree_compact: raw.a11y_tree,
             logs_delta,
             panic_summary,
         })
     }
 
-    /// Execute one or more GUI actions, wait for visual settling, compute visual diff ratio,
-    /// and return a single unified telemetry bundle (screenshot + a11y + delta logs + panic status).
+    /// Execute one or more background GUI actions via `cua-driver`, wait for visual settling,
+    /// compute visual diff ratio, and return a unified telemetry bundle.
     pub async fn act_and_observe(
         &self,
         req: GuiActAndObserveRequest,
     ) -> Result<GuiActAndObserveResult> {
         self.policy.ensure_active()?;
+        let driver = self.current_driver();
         let target_window = self
             .resolve_target_window(req.app_id.as_deref(), req.window_id.as_deref())
             .await?;
@@ -419,14 +1037,13 @@ impl GuiEngine {
             .validate_gui_window_scope(target_window.as_ref())?;
 
         // 1. Capture pre-action baseline for visual diffing
-        let before_img = self
-            .driver
-            .capture_rgba(target_window.as_ref())
+        let before_img = driver
+            .capture_rgba(target_window.as_ref(), 1280)
             .await
             .ok()
             .map(|(img, _)| img);
 
-        // 2. Execute action batch
+        // 2. Execute action batch through cua-driver (background delivery)
         let mut last_highlight: Option<(i32, i32)> = None;
         for action in &req.actions {
             self.policy.ensure_active()?;
@@ -434,8 +1051,7 @@ impl GuiEngine {
                 tokio::time::sleep(Duration::from_millis((*ms).min(10_000))).await;
                 continue;
             }
-            if let Some(pt) = self
-                .driver
+            if let Some(pt) = driver
                 .perform_action(action, target_window.as_ref())
                 .await?
             {
@@ -446,7 +1062,7 @@ impl GuiEngine {
 
         self.policy.record_audit(
             "gui_act",
-            &format!("Executed {} GUI action(s)", req.actions.len()),
+            &format!("Executed {} CUA background action(s)", req.actions.len()),
             true,
             target_window.as_ref().map(|w| w.title.clone()),
             last_highlight,
@@ -461,7 +1077,7 @@ impl GuiEngine {
 
         tokio::time::sleep(Duration::from_millis(120)).await;
         while Instant::now() < settle_deadline {
-            if let Ok((img, win)) = self.driver.capture_rgba(target_window.as_ref()).await {
+            if let Ok((img, win)) = driver.capture_rgba(target_window.as_ref(), 1280).await {
                 if let Some(prev) = &prev_img {
                     if compute_visual_diff_ratio(prev, &img) < 0.001 {
                         final_img = Some(img);
@@ -508,7 +1124,7 @@ impl GuiEngine {
         };
 
         let a11y_tree_compact = if req.include_a11y {
-            self.driver
+            driver
                 .accessibility_tree(final_win.as_ref())
                 .await
                 .unwrap_or(None)
@@ -522,7 +1138,7 @@ impl GuiEngine {
         };
 
         Ok(GuiActAndObserveResult {
-            driver: self.driver.name().to_string(),
+            driver: driver.name().to_string(),
             actions_executed: req.actions.len(),
             app_alive,
             ui_changed,
@@ -538,7 +1154,7 @@ impl GuiEngine {
 
     /// Capture a lightweight JPEG preview frame for the LAN Web Console Live Monitor.
     pub async fn capture_monitor_preview(&self) -> Result<(String, String, u32, u32)> {
-        let (img, _) = self.driver.capture_rgba(None).await?;
+        let (img, _) = self.current_driver().capture_rgba(None, 960).await?;
         self.record_flight_frame(&img);
         let (mime, b64, w, h) = encode_jpeg_preview(&img, 960)?;
         Ok((mime, b64, w, h))
@@ -555,7 +1171,7 @@ impl GuiEngine {
         let pid = app_id
             .and_then(|id| self.processes.get_process(id))
             .map(|p| p.pid);
-        let windows = self.driver.list_windows(pid).await.unwrap_or_default();
+        let windows = self.current_driver().list_windows(pid).await?;
         if let Some(wid) = window_id {
             if let Some(found) = windows.iter().find(|w| w.window_id == wid) {
                 return Ok(Some(found.clone()));
@@ -565,217 +1181,102 @@ impl GuiEngine {
     }
 }
 
-fn native_list_windows(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
-    let raw = xcap::Window::all().map_err(|e| anyhow!("xcap list windows failed: {e}"))?;
-    let mut out = Vec::new();
-    for w in raw {
-        let pid = w.pid().unwrap_or(0);
-        if let Some(target_pid) = filter_pid {
-            if pid != target_pid {
-                continue;
-            }
-        }
-        let width = w.width().unwrap_or(0);
-        let height = w.height().unwrap_or(0);
-        if width < 20 || height < 20 {
-            continue;
-        }
-        let scale_factor = w
-            .current_monitor()
-            .ok()
-            .and_then(|m| m.scale_factor().ok())
-            .unwrap_or(1.0);
-        out.push(WindowInfo {
-            window_id: w.id().map(|id| id.to_string()).unwrap_or_default(),
-            pid,
-            app_name: w.app_name().unwrap_or_default(),
-            title: w.title().unwrap_or_default(),
-            bounds: WindowBounds {
-                x: w.x().unwrap_or(0),
-                y: w.y().unwrap_or(0),
-                width,
-                height,
-                scale_factor,
-            },
-            is_focused: w.is_focused().unwrap_or(false),
-            is_minimized: w.is_minimized().unwrap_or(false),
-        });
-    }
-    Ok(out)
-}
-
-fn native_capture_rgba(target: Option<&WindowInfo>) -> Result<(RgbaImage, Option<WindowInfo>)> {
-    if let Some(t) = target {
-        let raw = xcap::Window::all().map_err(|e| anyhow!("xcap windows failed: {e}"))?;
-        if let Some(win) = raw
-            .into_iter()
-            .find(|w| w.id().map(|id| id.to_string()).unwrap_or_default() == t.window_id)
-        {
-            let img = win
-                .capture_image()
-                .map_err(|e| anyhow!("window capture failed: {e}"))?;
-            return Ok((img, Some(t.clone())));
-        }
-    }
-
-    let monitors = xcap::Monitor::all().map_err(|e| anyhow!("xcap monitors failed: {e}"))?;
-    let primary = monitors
-        .into_iter()
-        .find(|m| m.is_primary().unwrap_or(false))
-        .ok_or_else(|| anyhow!("no active monitor found"))?;
-    let img = primary
-        .capture_image()
-        .map_err(|e| anyhow!("monitor capture failed: {e}"))?;
-    Ok((img, None))
-}
-
-fn native_perform_action(
-    action: &GuiAction,
-    window: Option<&WindowInfo>,
-) -> Result<Option<(i32, i32)>> {
-    let mut enigo =
-        Enigo::new(&Settings::default()).map_err(|e| anyhow!("enigo init failed: {e}"))?;
-    let (ox, oy) = window.map(|w| (w.bounds.x, w.bounds.y)).unwrap_or((0, 0));
-
-    match action {
-        GuiAction::Click {
-            x,
-            y,
-            button,
-            double,
-        } => {
-            let sx = ox + *x;
-            let sy = oy + *y;
-            let btn = match button.to_lowercase().as_str() {
-                "right" => Button::Right,
-                "middle" => Button::Middle,
-                _ => Button::Left,
-            };
-            enigo
-                .move_mouse(sx, sy, Coordinate::Abs)
-                .map_err(|e| anyhow!("move_mouse failed: {e}"))?;
-            enigo
-                .button(btn, Direction::Click)
-                .map_err(|e| anyhow!("click failed: {e}"))?;
-            if *double {
-                std::thread::sleep(Duration::from_millis(60));
-                enigo
-                    .button(btn, Direction::Click)
-                    .map_err(|e| anyhow!("double click failed: {e}"))?;
-            }
-            Ok(Some((sx, sy)))
-        }
-        GuiAction::ClickA11y { a11y_id } => Err(anyhow!(
-            "ClickA11y('{a11y_id}') requires `cua-driver` sidecar; use coordinate click or install cua-driver"
-        )),
-        GuiAction::Move { x, y } => {
-            let sx = ox + *x;
-            let sy = oy + *y;
-            enigo
-                .move_mouse(sx, sy, Coordinate::Abs)
-                .map_err(|e| anyhow!("move_mouse failed: {e}"))?;
-            Ok(Some((sx, sy)))
-        }
-        GuiAction::Drag {
-            from_x,
-            from_y,
-            to_x,
-            to_y,
-        } => {
-            let sx1 = ox + *from_x;
-            let sy1 = oy + *from_y;
-            let sx2 = ox + *to_x;
-            let sy2 = oy + *to_y;
-            enigo
-                .move_mouse(sx1, sy1, Coordinate::Abs)
-                .map_err(|e| anyhow!("drag start failed: {e}"))?;
-            enigo
-                .button(Button::Left, Direction::Press)
-                .map_err(|e| anyhow!("drag press failed: {e}"))?;
-            std::thread::sleep(Duration::from_millis(40));
-            enigo
-                .move_mouse(sx2, sy2, Coordinate::Abs)
-                .map_err(|e| anyhow!("drag move failed: {e}"))?;
-            std::thread::sleep(Duration::from_millis(40));
-            enigo
-                .button(Button::Left, Direction::Release)
-                .map_err(|e| anyhow!("drag release failed: {e}"))?;
-            Ok(Some((sx2, sy2)))
-        }
-        GuiAction::TypeText { text } => {
-            enigo
-                .text(text)
-                .map_err(|e| anyhow!("type_text failed: {e}"))?;
-            Ok(None)
-        }
-        GuiAction::Hotkey { keys } => {
-            let parsed: Vec<Key> = keys.iter().filter_map(|k| parse_key(k)).collect();
-            if parsed.is_empty() {
-                return Err(anyhow!("no valid keys in hotkey: {keys:?}"));
-            }
-            for k in &parsed[..parsed.len() - 1] {
-                enigo
-                    .key(*k, Direction::Press)
-                    .map_err(|e| anyhow!("hotkey press failed: {e}"))?;
-            }
-            enigo
-                .key(*parsed.last().unwrap(), Direction::Click)
-                .map_err(|e| anyhow!("hotkey tap failed: {e}"))?;
-            for k in parsed[..parsed.len() - 1].iter().rev() {
-                let _ = enigo.key(*k, Direction::Release);
-            }
-            Ok(None)
-        }
-        GuiAction::Scroll {
-            x,
-            y,
-            delta_x,
-            delta_y,
-        } => {
-            let sx = ox + *x;
-            let sy = oy + *y;
-            enigo
-                .move_mouse(sx, sy, Coordinate::Abs)
-                .map_err(|e| anyhow!("scroll move failed: {e}"))?;
-            if *delta_y != 0 {
-                enigo
-                    .scroll(*delta_y, enigo::Axis::Vertical)
-                    .map_err(|e| anyhow!("scroll vertical failed: {e}"))?;
-            }
-            if *delta_x != 0 {
-                enigo
-                    .scroll(*delta_x, enigo::Axis::Horizontal)
-                    .map_err(|e| anyhow!("scroll horizontal failed: {e}"))?;
-            }
-            Ok(Some((sx, sy)))
-        }
-        GuiAction::WaitMs { .. } => Ok(None),
+fn build_cua_driver(
+    policy: Arc<PolicyEngine>,
+    configured_cua_path: Option<&str>,
+) -> Arc<dyn GuiDriver> {
+    if let Some(bin) = resolve_cua_driver_binary(configured_cua_path) {
+        tracing::info!("Using cua-driver binary: {}", bin.display());
+        Arc::new(CuaDriverAdapter::new(bin, policy))
+    } else {
+        tracing::warn!(
+            "cua-driver binary not found (configured={:?}); GUI control is disabled until cua-driver is available",
+            configured_cua_path
+        );
+        Arc::new(UnavailableCuaDriver::new(configured_cua_path))
     }
 }
 
-fn parse_key(raw: &str) -> Option<Key> {
-    match raw.to_lowercase().as_str() {
-        "cmd" | "meta" | "super" | "win" | "command" => Some(Key::Meta),
-        "ctrl" | "control" => Some(Key::Control),
-        "alt" | "option" => Some(Key::Alt),
-        "shift" => Some(Key::Shift),
-        "enter" | "return" => Some(Key::Return),
-        "tab" => Some(Key::Tab),
-        "esc" | "escape" => Some(Key::Escape),
-        "space" => Some(Key::Space),
-        "backspace" => Some(Key::Backspace),
-        "delete" | "del" => Some(Key::Delete),
-        "up" => Some(Key::UpArrow),
-        "down" => Some(Key::DownArrow),
-        "left" => Some(Key::LeftArrow),
-        "right" => Some(Key::RightArrow),
-        "home" => Some(Key::Home),
-        "end" => Some(Key::End),
-        "pageup" => Some(Key::PageUp),
-        "pagedown" => Some(Key::PageDown),
-        s if s.chars().count() == 1 => s.chars().next().map(Key::Unicode),
-        _ => None,
+fn parse_window_id(raw: &str) -> Result<u64> {
+    raw.trim()
+        .parse::<u64>()
+        .map_err(|_| anyhow!("invalid numeric window_id for cua-driver: '{raw}'"))
+}
+
+fn normalize_mouse_button(raw: &str) -> &'static str {
+    match raw.trim().to_lowercase().as_str() {
+        "right" => "right",
+        "middle" => "middle",
+        _ => "left",
     }
+}
+
+fn normalize_cua_key(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "enter" => "return".into(),
+        "esc" => "escape".into(),
+        "control" => "ctrl".into(),
+        "option" => "alt".into(),
+        "del" => "delete".into(),
+        "meta" | "super" | "windows" => {
+            #[cfg(target_os = "macos")]
+            {
+                "cmd".into()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                "win".into()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+fn extract_text_content(result: &Value) -> Option<String> {
+    let parts: Vec<&str> = result
+        .get("content")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|c| c.get("text").and_then(Value::as_str))
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn extract_image_rgba(result: &Value) -> Result<Option<RgbaImage>> {
+    let Some(content) = result.get("content").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let Some(b64) = content
+        .iter()
+        .filter(|c| c.get("type").and_then(Value::as_str) == Some("image"))
+        .find_map(|c| c.get("data").and_then(Value::as_str))
+    else {
+        return Ok(None);
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| anyhow!("failed decoding base64 image from cua-driver: {e}"))?;
+    let img = image::load_from_memory(&bytes)
+        .map_err(|e| anyhow!("failed decoding PNG/JPEG image from cua-driver: {e}"))?
+        .to_rgba8();
+    Ok(Some(img))
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...[truncated]", &s[..end])
 }
 
 /// Fast sampled pixel diff ratio (0.0 .. 1.0) between two RGBA screenshots.
@@ -889,5 +1390,53 @@ mod tests {
         }
         let ratio = compute_visual_diff_ratio(&a, &b);
         assert!(ratio > 0.45 && ratio < 0.55);
+    }
+
+    #[test]
+    fn truncate_utf8_handles_multibyte_boundaries() {
+        let text = "你好世界rcua后台模式";
+        let cut = truncate_utf8(text, 5);
+        assert!(cut.starts_with("你"));
+        assert!(cut.ends_with("...[truncated]"));
+    }
+
+    #[test]
+    fn normalize_keys_maps_common_aliases() {
+        assert_eq!(normalize_cua_key("Enter"), "return");
+        assert_eq!(normalize_cua_key("ESC"), "escape");
+        assert_eq!(normalize_cua_key("Control"), "ctrl");
+        assert_eq!(normalize_cua_key("Option"), "alt");
+        assert_eq!(normalize_cua_key("Del"), "delete");
+    }
+
+    #[tokio::test]
+    async fn unavailable_cua_driver_errors_without_fallback() {
+        let driver = UnavailableCuaDriver::new(Some("/nonexistent/cua-driver"));
+        assert_eq!(driver.name(), "cua-driver (not found)");
+        let err = driver.list_windows(None).await.unwrap_err().to_string();
+        assert!(err.contains("cua-driver unavailable"));
+        assert!(err.contains("/nonexistent/cua-driver"));
+    }
+
+    #[test]
+    fn extract_text_and_image_from_cua_mcp_result() {
+        let mut png_bytes = Cursor::new(Vec::new());
+        let img = RgbaImage::from_pixel(4, 3, Rgba([10, 20, 30, 255]));
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut png_bytes, ImageFormat::Png)
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes.into_inner());
+        let result = json!({
+            "content": [
+                { "type": "text", "text": "[1] Button \"OK\" (s00000001:1)" },
+                { "type": "image", "data": b64, "mimeType": "image/png" }
+            ]
+        });
+
+        let text = extract_text_content(&result).unwrap();
+        assert!(text.contains("s00000001:1"));
+
+        let decoded = extract_image_rgba(&result).unwrap().unwrap();
+        assert_eq!(decoded.dimensions(), (4, 3));
     }
 }
