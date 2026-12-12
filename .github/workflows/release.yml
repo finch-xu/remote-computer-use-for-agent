@@ -138,7 +138,7 @@ jobs:
               $expectedHash = ($matchLine.Trim() -split '\s+')[0].ToLowerInvariant()
               $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
               if ($actualHash -ne $expectedHash) {
-                throw "SHA256 mismatch for $assetName: expected $expectedHash, got $actualHash"
+                throw "SHA256 mismatch for ${assetName}: expected $expectedHash, got $actualHash"
               }
               Write-Host "Verified SHA256 for $assetName ($actualHash)"
             }
