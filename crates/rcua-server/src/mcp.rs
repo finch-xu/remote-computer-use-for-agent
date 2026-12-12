@@ -329,7 +329,7 @@ fn mcp_tool_definitions() -> Value {
 async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Result<Value> {
     match name {
         "node_info" => {
-            let info = state.collect_node_info();
+            let info = state.collect_node_info_async().await;
             Ok(text_result(&serde_json::to_string_pretty(&info)?))
         }
         "node_list_peers" => {

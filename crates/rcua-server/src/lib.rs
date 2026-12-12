@@ -12,7 +12,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use mdns::LanDiscovery;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rcua_gui::GuiEngine;
 use rcua_platform::{
     check_permissions, detect_displays, detect_lan_addresses, detect_script_runtimes,
@@ -25,6 +25,7 @@ use rcua_protocol::{
     FsEntry, GuiActAndObserveRequest, GuiObserveRequest, GuiWaitRequest, MonitorWsMessage,
     NodeConfig, NodeInfo, PeerConfig, ProcessExecRequest, ProcessStartRequest,
     RuntimeControlState, ScriptRunRequest, ScriptRunResult, SyncApplyRequest, SyncPlanRequest,
+    ToolchainInfo,
 };
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -32,13 +33,21 @@ use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
 
 #[derive(Embed)]
 #[folder = "../../web/dist"]
 struct WebAssets;
+
+const HOST_PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedHostProbes {
+    refreshed_at: Instant,
+    toolchains: Vec<ToolchainInfo>,
+    script_runtimes: Vec<ToolchainInfo>,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -50,6 +59,7 @@ pub struct AppState {
     pub discovery: LanDiscovery,
     pub events_tx: broadcast::Sender<MonitorWsMessage>,
     keep_awake: Arc<RwLock<Option<KeepAwakeGuard>>>,
+    probe_cache: Arc<Mutex<Option<CachedHostProbes>>>,
 }
 
 impl AppState {
@@ -79,6 +89,7 @@ impl AppState {
             discovery,
             events_tx,
             keep_awake: Arc::new(RwLock::new(keep_awake)),
+            probe_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -116,8 +127,26 @@ impl AppState {
         })
     }
 
+    fn get_cached_host_probes(&self) -> (Vec<ToolchainInfo>, Vec<ToolchainInfo>) {
+        let mut guard = self.probe_cache.lock();
+        if let Some(cached) = guard.as_ref() {
+            if cached.refreshed_at.elapsed() < HOST_PROBE_CACHE_TTL {
+                return (cached.toolchains.clone(), cached.script_runtimes.clone());
+            }
+        }
+        let toolchains = detect_toolchains();
+        let script_runtimes = detect_script_runtimes();
+        *guard = Some(CachedHostProbes {
+            refreshed_at: Instant::now(),
+            toolchains: toolchains.clone(),
+            script_runtimes: script_runtimes.clone(),
+        });
+        (toolchains, script_runtimes)
+    }
+
     pub fn collect_node_info(&self) -> NodeInfo {
         let cfg = self.config.read().clone();
+        let (toolchains, script_runtimes) = self.get_cached_host_probes();
         NodeInfo {
             node_name: cfg.node_name,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -128,11 +157,18 @@ impl AppState {
             control_state: self.policy.control_state(),
             active_gui_driver: self.gui.driver_name().to_string(),
             displays: detect_displays(),
-            toolchains: detect_toolchains(),
-            script_runtimes: detect_script_runtimes(),
+            toolchains,
+            script_runtimes,
             allowed_roots: cfg.policy.allowed_roots,
             permissions: check_permissions(cfg.cua_driver_path.as_deref()),
         }
+    }
+
+    pub async fn collect_node_info_async(&self) -> NodeInfo {
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.collect_node_info())
+            .await
+            .unwrap_or_else(|_| self.collect_node_info())
     }
 
     pub fn update_config(&self, mut next: NodeConfig) -> Result<NodeConfig> {
@@ -371,7 +407,7 @@ async fn api_health(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn api_node_info(State(state): State<AppState>) -> Json<NodeInfo> {
-    Json(state.collect_node_info())
+    Json(state.collect_node_info_async().await)
 }
 
 async fn api_get_config(State(state): State<AppState>) -> Json<NodeConfig> {
@@ -401,7 +437,9 @@ async fn api_rotate_token(
 
 async fn api_permissions(State(state): State<AppState>) -> Json<Value> {
     let cua_path = state.config.read().cua_driver_path.clone();
-    let report = check_permissions(cua_path.as_deref());
+    let report = tokio::task::spawn_blocking(move || check_permissions(cua_path.as_deref()))
+        .await
+        .unwrap_or_else(|_| check_permissions(None));
     Json(json!(report))
 }
 

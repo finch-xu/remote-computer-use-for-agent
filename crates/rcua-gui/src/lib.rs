@@ -4,7 +4,7 @@ use base64::Engine;
 use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use image::{imageops::FilterType, DynamicImage, ImageFormat, Rgba, RgbaImage};
 use parking_lot::RwLock;
-use rcua_platform::resolve_cua_driver_binary;
+use rcua_platform::{new_hidden_command, resolve_cua_driver_binary};
 use rcua_policy::PolicyEngine;
 use rcua_process::ProcessManager;
 use rcua_protocol::{
@@ -14,7 +14,7 @@ use rcua_protocol::{
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -132,8 +132,8 @@ impl GuiDriver for CuaDriverAdapter {
         let bin = self.binary.clone();
         let target_title = window.map(|w| w.title.clone());
         let output = tokio::task::spawn_blocking(move || {
-            let mut cmd = Command::new(&bin);
-            cmd.args(["tree", "--json"]);
+            let mut cmd = new_hidden_command(&bin);
+            cmd.args(["tree", "--json"]).stdin(Stdio::null());
             if let Some(title) = target_title {
                 if !title.is_empty() {
                     cmd.args(["--window", &title]);
@@ -167,7 +167,10 @@ impl GuiDriver for CuaDriverAdapter {
             let bin = self.binary.clone();
             let id = a11y_id.clone();
             let out = tokio::task::spawn_blocking(move || {
-                Command::new(&bin).args(["click", "--id", &id]).output()
+                new_hidden_command(&bin)
+                    .args(["click", "--id", &id])
+                    .stdin(Stdio::null())
+                    .output()
             })
             .await??;
             if out.status.success() {

@@ -2,11 +2,36 @@ use anyhow::Result;
 use rcua_protocol::{
     DisplayInfo, PermissionItem, PermissionReport, PermissionState, ToolchainInfo,
 };
+use std::ffi::OsStr;
 use std::net::UdpSocket;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Child;
 use std::process::{Command, Stdio};
+
+/// Windows process creation flag (`CREATE_NO_WINDOW`) that prevents console-subsystem
+/// child processes (including `.cmd`/`.bat` wrappers via `cmd.exe`) from flashing a
+/// visible terminal window when spawned from a GUI application.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Create a `std::process::Command` configured to never flash a console window on Windows.
+pub fn new_hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
+    let mut cmd = Command::new(program);
+    configure_command_hidden(&mut cmd);
+    cmd
+}
+
+/// Apply `CREATE_NO_WINDOW` to an existing `std::process::Command` on Windows.
+pub fn configure_command_hidden(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
 
 /// Discover likely LAN IPv4 addresses for displaying in the Web UI / tray menu.
 pub fn detect_lan_addresses() -> Vec<String> {
@@ -84,7 +109,7 @@ fn probe_binaries(candidates: &[(&str, &[&str])]) -> Vec<ToolchainInfo> {
     let mut found = Vec::new();
     for (name, args) in candidates {
         if let Some(path) = find_in_path(name) {
-            let version = Command::new(&path)
+            let version = new_hidden_command(&path)
                 .args(*args)
                 .stdin(Stdio::null())
                 .output()
@@ -113,7 +138,11 @@ fn probe_binaries(candidates: &[(&str, &[&str])]) -> Vec<ToolchainInfo> {
 pub fn find_in_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
-    let exts: &[&str] = &["", ".exe", ".cmd", ".bat"];
+    let exts: &[&str] = if std::path::Path::new(bin).extension().is_some() {
+        &[""]
+    } else {
+        &[".exe", ".cmd", ".bat"]
+    };
     #[cfg(not(windows))]
     let exts: &[&str] = &[""];
 
@@ -163,8 +192,9 @@ pub fn resolve_cua_driver_binary(configured: Option<&str>) -> Option<PathBuf> {
 pub fn check_permissions(configured_cua_path: Option<&str>) -> PermissionReport {
     let cua_bin = resolve_cua_driver_binary(configured_cua_path);
     let cua_version = cua_bin.as_ref().and_then(|bin| {
-        Command::new(bin)
+        new_hidden_command(bin)
             .arg("--version")
+            .stdin(Stdio::null())
             .output()
             .ok()
             .and_then(|o| {
@@ -177,8 +207,9 @@ pub fn check_permissions(configured_cua_path: Option<&str>) -> PermissionReport 
     let mut used_cua = false;
 
     if let Some(bin) = &cua_bin {
-        if let Ok(out) = Command::new(bin)
+        if let Ok(out) = new_hidden_command(bin)
             .args(["permissions", "status", "--json"])
+            .stdin(Stdio::null())
             .output()
         {
             if out.status.success() {
@@ -358,7 +389,10 @@ pub fn trigger_permission_grant(
     configured_cua_path: Option<&str>,
 ) -> Result<String> {
     if let Some(bin) = resolve_cua_driver_binary(configured_cua_path) {
-        let out = Command::new(bin).args(["permissions", "grant"]).output()?;
+        let out = new_hidden_command(bin)
+            .args(["permissions", "grant"])
+            .stdin(Stdio::null())
+            .output()?;
         let combined = format!(
             "{}\n{}",
             String::from_utf8_lossy(&out.stdout),
@@ -391,7 +425,11 @@ pub fn trigger_permission_grant(
 /// Run `cua-driver doctor` when available, or return native diagnostic hints.
 pub fn run_cua_doctor(configured_cua_path: Option<&str>) -> String {
     if let Some(bin) = resolve_cua_driver_binary(configured_cua_path) {
-        if let Ok(out) = Command::new(bin).arg("doctor").output() {
+        if let Ok(out) = new_hidden_command(bin)
+            .arg("doctor")
+            .stdin(Stdio::null())
+            .output()
+        {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             let combined = format!("{stdout}\n{stderr}").trim().to_string();
@@ -452,7 +490,7 @@ impl Drop for KeepAwakeGuard {
 pub fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let _ = new_hidden_command("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

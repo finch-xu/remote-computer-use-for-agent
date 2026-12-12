@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use parking_lot::RwLock;
-use rcua_platform::{find_in_path, kill_process_tree};
+use rcua_platform::{find_in_path, kill_process_tree, new_hidden_command};
 use rcua_policy::PolicyEngine;
 use rcua_protocol::{
     AppLaunchRequest, LogLine, ProcessExecRequest, ProcessExecResult, ProcessInfo,
@@ -58,7 +58,7 @@ impl ProcessManager {
         let filtered_env = self.policy.filter_env(&req.env);
         let started = Instant::now();
 
-        let mut cmd = Command::new(&req.program);
+        let mut cmd = Command::from(new_hidden_command(&req.program));
         cmd.args(&req.args)
             .current_dir(&valid_cwd)
             .env_clear()
@@ -165,7 +165,7 @@ impl ProcessManager {
         let valid_cwd = self.policy.validate_command(program, args, cwd)?;
         let filtered_env = self.policy.filter_env(extra_env);
 
-        let mut cmd = Command::new(program);
+        let mut cmd = Command::from(new_hidden_command(program));
         cmd.args(args)
             .current_dir(&valid_cwd)
             .env_clear()
@@ -448,7 +448,7 @@ impl ProcessManager {
         let filtered_env = self.policy.filter_env(&extra_env);
         let started = Instant::now();
 
-        let child = Command::new(&program)
+        let child = Command::from(new_hidden_command(&program))
             .args(&cmd_args)
             .current_dir(&valid_cwd)
             .env_clear()
