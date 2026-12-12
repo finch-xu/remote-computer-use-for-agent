@@ -16,7 +16,8 @@ use parking_lot::{Mutex, RwLock};
 use rcua_gui::GuiEngine;
 use rcua_platform::{
     check_permissions, detect_displays, detect_lan_addresses, detect_script_runtimes,
-    detect_toolchains, run_cua_doctor, trigger_permission_grant, KeepAwakeGuard,
+    detect_toolchains, run_cua_doctor, supports_permission_grant, trigger_permission_grant,
+    KeepAwakeGuard,
 };
 use rcua_policy::PolicyEngine;
 use rcua_process::ProcessManager;
@@ -460,8 +461,14 @@ async fn api_permissions_grant(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let cua_path = state.config.read().cua_driver_path.clone();
     let id = body.permission_id.as_deref().unwrap_or("accessibility");
-    let msg = trigger_permission_grant(id, cua_path.as_deref())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let msg = trigger_permission_grant(id, cua_path.as_deref()).map_err(|err| {
+        let status = if supports_permission_grant(id) {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        (status, err.to_string())
+    })?;
     Ok(Json(json!({ "message": msg })))
 }
 

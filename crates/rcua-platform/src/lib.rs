@@ -4,7 +4,7 @@ use rcua_protocol::{
 };
 use std::ffi::OsStr;
 use std::net::UdpSocket;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Child;
 use std::process::{Command, Stdio};
@@ -273,31 +273,21 @@ pub fn check_permissions(configured_cua_path: Option<&str>) -> PermissionReport 
             })
     });
 
+    host_permission_report(std::env::consts::OS, cua_bin.as_deref(), cua_version)
+}
+
+fn host_permission_report(
+    platform: &str,
+    cua_bin: Option<&Path>,
+    cua_version: Option<String>,
+) -> PermissionReport {
     let mut items = Vec::new();
-    let mut used_cua = false;
-
-    if let Some(bin) = &cua_bin {
-        if let Ok(out) = new_hidden_command(bin)
-            .args(["permissions", "status", "--json"])
-            .stdin(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                    used_cua = true;
-                    parse_cua_permissions_json(&json, &mut items);
-                }
-            }
-        }
-        if !used_cua {
-            collect_native_permissions(&mut items, true);
-        }
-    } else {
-        #[cfg(target_os = "windows")]
-        let hint = "cua-driver.exe not found next to rcua.exe or in PATH. Reinstall the full rcua Windows bundle or run `irm https://cua.ai/driver/install.ps1 | iex`, then click Re-check.";
-        #[cfg(not(target_os = "windows"))]
-        let hint = "cua-driver binary not found next to rcua or in PATH. Install via `/bin/bash -c \"$(curl -fsSL https://cua.ai/driver/install.sh)\"` or set the binary path in Host Permissions.";
-
+    if cua_bin.is_none() {
+        let hint = if platform == "windows" {
+            "cua-driver.exe not found next to rcua.exe or in PATH. Reinstall the full rcua Windows bundle or run `irm https://cua.ai/driver/install.ps1 | iex`, then click Re-check."
+        } else {
+            "cua-driver binary not found next to rcua or in PATH. Install via `/bin/bash -c \"$(curl -fsSL https://cua.ai/driver/install.sh)\"` or set the binary path in Host Permissions."
+        };
         items.push(PermissionItem {
             id: "cua_driver".into(),
             name: "Cua Driver Sidecar (后台无抢鼠标引擎)".into(),
@@ -305,10 +295,30 @@ pub fn check_permissions(configured_cua_path: Option<&str>) -> PermissionReport 
             source: "rcua-sidecar".into(),
             hint: Some(hint.into()),
         });
-        collect_native_permissions(&mut items, false);
+    }
+
+    match platform {
+        #[cfg(target_os = "macos")]
+        "macos" => collect_macos_permissions(cua_bin, &mut items),
+        "windows" => items.push(PermissionItem {
+            id: "interactive_session".into(),
+            name: "Interactive Desktop Session (UI Automation)".into(),
+            state: PermissionState::NotRequired,
+            source: "native-windows".into(),
+            hint: Some("No separate OS grant is required. Run rcua in the signed-in user's interactive desktop session (not Session 0). Session access is not checked.".into()),
+        }),
+        "linux" => {
+            let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
+            let display_found = session_type == "x11"
+                && std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty())
+                && xcap::Monitor::all().is_ok_and(|monitors| !monitors.is_empty());
+            items.push(linux_display_session(&session_type, display_found));
+        }
+        _ => {}
     }
 
     let all_ready = cua_bin.is_some()
+        && !items.is_empty()
         && items.iter().all(|i| {
             matches!(
                 i.state,
@@ -317,7 +327,7 @@ pub fn check_permissions(configured_cua_path: Option<&str>) -> PermissionReport 
         });
 
     PermissionReport {
-        platform: std::env::consts::OS.to_string(),
+        platform: platform.to_string(),
         all_ready,
         screen_locked: detect_screen_locked(),
         cua_driver_available: cua_bin.is_some(),
@@ -326,6 +336,22 @@ pub fn check_permissions(configured_cua_path: Option<&str>) -> PermissionReport 
     }
 }
 
+fn linux_display_session(session_type: &str, display_found: bool) -> PermissionItem {
+    let ready = session_type == "x11" && display_found;
+    PermissionItem {
+        id: "display_session".into(),
+        name: format!("Desktop Session ({session_type})"),
+        state: if ready {
+            PermissionState::Granted
+        } else {
+            PermissionState::Unknown
+        },
+        source: "native-linux".into(),
+        hint: (!ready).then(|| "Desktop access could not be verified. Check the graphical session and DISPLAY; Wayland may restrict capture and input.".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn parse_cua_permissions_json(json: &serde_json::Value, items: &mut Vec<PermissionItem>) {
     // Support both flat objects ({"accessibility": true, "screen_recording": true})
     // and nested status objects from cua-driver.
@@ -379,10 +405,22 @@ fn parse_cua_permissions_json(json: &serde_json::Value, items: &mut Vec<Permissi
     }
 }
 
-fn collect_native_permissions(items: &mut Vec<PermissionItem>, cua_available: bool) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = cua_available;
+#[cfg(target_os = "macos")]
+fn collect_macos_permissions(cua_bin: Option<&Path>, items: &mut Vec<PermissionItem>) {
+    let status = cua_bin.and_then(|bin| {
+        let output = new_hidden_command(bin)
+            .args(["permissions", "status", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        serde_json::from_slice(&output.stdout).ok()
+    });
+    if let Some(json) = status {
+        parse_cua_permissions_json(&json, items);
+    } else {
         let ax_ok = macos_ax_is_trusted();
         let sc_ok = macos_screen_capture_preflight();
         items.push(PermissionItem {
@@ -416,42 +454,6 @@ fn collect_native_permissions(items: &mut Vec<PermissionItem>, cua_available: bo
             },
         });
     }
-
-    #[cfg(target_os = "windows")]
-    {
-        items.push(PermissionItem {
-            id: "interactive_session".into(),
-            name: "Interactive Desktop Session (UI Automation)".into(),
-            state: PermissionState::Granted,
-            source: if cua_available {
-                "cua-driver".into()
-            } else {
-                "native-windows".into()
-            },
-            hint: Some("Windows requires no extra TCC grant; ensure rcua runs in your interactive desktop session (not Session 0).".into()),
-        });
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".into());
-        let state = if cua_available || session_type == "x11" {
-            PermissionState::Granted
-        } else {
-            PermissionState::Unknown
-        };
-        items.push(PermissionItem {
-            id: "display_session".into(),
-            name: format!("Desktop Session ({session_type})"),
-            state,
-            source: if cua_available {
-                "cua-driver".into()
-            } else {
-                "native-linux".into()
-            },
-            hint: None,
-        });
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -472,11 +474,21 @@ fn macos_screen_capture_preflight() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
+pub fn supports_permission_grant(permission_id: &str) -> bool {
+    cfg!(target_os = "macos") && matches!(permission_id, "accessibility" | "screen_recording")
+}
+
 /// Trigger OS permission prompt or `cua-driver permissions grant`.
 pub fn trigger_permission_grant(
     permission_id: &str,
     configured_cua_path: Option<&str>,
 ) -> Result<String> {
+    anyhow::ensure!(
+        supports_permission_grant(permission_id),
+        "Permission grant for {permission_id} is not supported on {}",
+        std::env::consts::OS
+    );
+
     if let Some(bin) = resolve_cua_driver_binary(configured_cua_path) {
         let out = new_hidden_command(bin)
             .args(["permissions", "grant"])
@@ -490,25 +502,14 @@ pub fn trigger_permission_grant(
         return Ok(combined.trim().to_string());
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        let url = match permission_id {
-            "screen_recording" => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-            }
-            _ => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-        };
-        let _ = Command::new("open").arg(url).spawn();
-        return Ok(format!("Opened macOS System Settings for {permission_id}"));
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(format!(
-            "No interactive OS permission grant required for {permission_id} on {}",
-            std::env::consts::OS
-        ))
-    }
+    let url = match permission_id {
+        "screen_recording" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        }
+        _ => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    };
+    let _ = Command::new("open").arg(url).spawn();
+    Ok(format!("Opened macOS System Settings for {permission_id}"))
 }
 
 /// Run `cua-driver doctor` when available, or return native diagnostic hints.
@@ -594,5 +595,96 @@ pub fn kill_process_tree(pid: u32) {
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_only_requires_driver_and_gives_session_guidance() {
+        let report = host_permission_report("windows", Some(Path::new("cua-driver.exe")), None);
+        assert!(report.all_ready);
+        assert_eq!(report.items.len(), 1);
+        let session = &report.items[0];
+        assert_eq!(session.id, "interactive_session");
+        assert_eq!(session.state, PermissionState::NotRequired);
+        assert!(session.hint.is_some());
+
+        let missing = host_permission_report("windows", None, None);
+        assert!(!missing.all_ready);
+        assert!(!missing.cua_driver_available);
+        assert_eq!(missing.items[0].id, "cua_driver");
+        assert_eq!(missing.items[0].state, PermissionState::Denied);
+        assert!(missing.items[0]
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains("cua-driver.exe"));
+        assert_eq!(missing.items[1].id, "interactive_session");
+    }
+
+    #[test]
+    fn linux_requires_an_observable_x11_display() {
+        for (session, display_found) in [
+            ("wayland", true),
+            ("tty", false),
+            ("unknown", false),
+            ("x11", false),
+        ] {
+            let item = linux_display_session(session, display_found);
+            assert_eq!(item.id, "display_session");
+            assert_eq!(item.state, PermissionState::Unknown);
+            assert!(item.hint.is_some());
+        }
+        assert_eq!(
+            linux_display_session("x11", true).state,
+            PermissionState::Granted
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn macos_permissions_cannot_be_granted_on_other_hosts() {
+        for id in ["accessibility", "screen_recording"] {
+            assert!(!supports_permission_grant(id));
+            assert!(trigger_permission_grant(id, None).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_permission_ids_never_run_the_driver() {
+        for id in [
+            "interactive_session",
+            "display_session",
+            "cua_driver",
+            "other",
+        ] {
+            assert!(
+                trigger_permission_grant(id, Some("/usr/bin/true")).is_err(),
+                "{id}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_retains_driver_permission_states() {
+        assert!(supports_permission_grant("accessibility"));
+        assert!(supports_permission_grant("screen_recording"));
+        let mut items = Vec::new();
+        parse_cua_permissions_json(
+            &serde_json::json!({
+                "accessibility": true,
+                "screen_recording": { "granted": true, "stale": true }
+            }),
+            &mut items,
+        );
+        assert_eq!(items[0].id, "accessibility");
+        assert_eq!(items[0].state, PermissionState::Granted);
+        assert_eq!(items[1].id, "screen_recording");
+        assert_eq!(items[1].state, PermissionState::Stale);
     }
 }

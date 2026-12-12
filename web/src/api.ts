@@ -206,6 +206,7 @@ export class RcuaApi {
     return this.request<{
       runtime_used: string;
       exit_code: number;
+      timed_out: boolean;
       duration_ms: number;
       stdout: string;
       stderr: string;

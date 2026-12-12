@@ -47,6 +47,10 @@ cargo run -p rcua-cli -- serve
 
 Open `http://<host-lan-ip>:9527` from any browser on your LAN (or use the desktop window directly) to configure authorized workspaces, inspect OS permissions, and copy your MCP config JSON.
 
+- **Appearance** defaults to System. Choose Light or Dark in the sidebar to override it on this client only.
+- **Live Monitor** keeps the preview in place while you scroll the activity log. When viewing older entries, use the new-event indicator to return to the latest entry.
+- **Environment checks** reflect the host, not the browser. Only macOS requests Accessibility and Screen Recording grants. On Windows, run in a signed-in desktop session; the reminder does not verify session access. On Linux, check the graphical session and `DISPLAY` if desktop access is unconfirmed.
+
 ### 3. Connect Your Coding Agent (MCP)
 
 **Option A — Streamable HTTP (Direct):**

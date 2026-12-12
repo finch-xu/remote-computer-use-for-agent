@@ -1,0 +1,40 @@
+.monitor-grid {
+  display: grid;
+  height: 100%;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr) clamp(254px, 30%, 400px);
+  gap: 16px;
+}
+.monitor-grid :is(.panel, .monitor-left, .audit-body) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.monitor-left { gap: 14px; }
+.monitor-grid .panel-head { width: 100%; padding: 0 15px; min-height: 46px; flex-shrink: 0; }
+.preview, .screen, .audit-body { flex: 1; }
+.screen { position: relative; display: grid; place-items: center; min-height: 0; background: #0b0c10; color: #bcc0ce; }
+.screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.preview footer { display: flex; justify-content: space-between; padding: 8px 14px; color: var(--muted); font: 12px/1.4 ui-monospace, monospace; }
+.processes { max-height: 31%; flex-shrink: 0; }
+.processes .row { padding: 8px 14px; gap: 5px; border-top: 1px solid var(--border); }
+.process-list, .audit-list { overflow-y: auto; overscroll-behavior: contain; }
+.audit-filters { display: flex; gap: 8px; padding: 0 14px 12px; border-bottom: 1px solid var(--border); }
+.audit-filters select { flex: 1; width: 0; font-size: 12px; }
+.audit-body { position: relative; }
+.audit-list { height: 100%; overflow-anchor: none; }
+.timeline .error { max-height: 20%; overflow: auto; }
+.new-events { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 1; }
+.timeline article { padding: 12px 16px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.timeline article.rejected { background: color-mix(in srgb, var(--danger) 5%, transparent); box-shadow: inset 2px 0 var(--danger); }
+.audit-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font: 12px ui-monospace, monospace; color: var(--muted); margin-bottom: 5px; }
+.audit-meta strong { color: var(--accent); text-transform: uppercase; }
+.timeline details { font-size: 12px; color: var(--muted); margin-top: 5px; }
+.timeline pre { white-space: pre-wrap; }
+@media (max-width: 700px) {
+  .monitor-grid { grid-template: minmax(0, 55fr) minmax(0, 45fr) / minmax(0, 1fr); gap: 8px; }
+  .monitor-left { gap: 6px; }
+  .monitor-grid .panel-head { min-height: 36px; }
+  .processes { max-height: max(38px, 36%); }
+}
