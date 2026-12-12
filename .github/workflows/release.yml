@@ -1,0 +1,147 @@
+name: Release (Windows x64)
+
+# Manual trigger only — never runs automatically on push or tags.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Leave empty to use v<Cargo.toml version>."
+        required: false
+        default: ""
+        type: string
+      draft:
+        description: "Create as draft release"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows-x64:
+    name: Build & Release Windows x64
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Setup Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}".Trim()
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $cargoToml = Get-Content -Raw Cargo.toml
+            if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
+              $tag = "v$($Matches[1])"
+            } else {
+              $tag = "v0.1.0"
+            }
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release tag: $tag"
+
+      - name: Install and build unified React 19 Web UI
+        shell: pwsh
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Build Windows x64 CLI (rcua.exe)
+        shell: pwsh
+        run: |
+          cargo build --release -p rcua-cli --target x86_64-pc-windows-msvc
+
+      - name: Build Windows x64 Tauri 2 Desktop installers (MSI + NSIS)
+        shell: pwsh
+        working-directory: apps/rcua-desktop/src-tauri
+        run: |
+          npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles msi,nsis
+
+      - name: Collect Windows x64 release artifacts
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+
+          # Package standalone CLI binary
+          $cliStage = "release-assets/cli-stage"
+          New-Item -ItemType Directory -Force -Path $cliStage | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/rcua.exe" "$cliStage/rcua.exe"
+          Copy-Item "README.md" "$cliStage/README.md"
+          Copy-Item "LICENSE" "$cliStage/LICENSE"
+          Compress-Archive -Path "$cliStage/*" -DestinationPath "release-assets/rcua-cli-$tag-windows-x64.zip" -Force
+          Remove-Item -Recurse -Force $cliStage
+
+          # Collect Tauri 2 NSIS (.exe) and MSI (.msi) installers
+          $bundleRoot = "target/x86_64-pc-windows-msvc/release/bundle"
+          Get-ChildItem -Path "$bundleRoot/nsis" -Filter "*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "release-assets/$($_.Name)"
+          }
+          Get-ChildItem -Path "$bundleRoot/msi" -Filter "*.msi" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName "release-assets/$($_.Name)"
+          }
+
+          # Generate SHA256 checksums
+          $checksumLines = Get-ChildItem -Path release-assets -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          $checksumLines | Out-File -FilePath "release-assets/SHA256SUMS-windows-x64.txt" -Encoding utf8
+
+          Write-Host "Prepared artifacts:"
+          Get-ChildItem -Path release-assets -File | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $files = Get-ChildItem -Path release-assets -File | ForEach-Object { $_.FullName }
+
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Updating existing release $tag with new Windows x64 assets..."
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $ghArgs = @(
+              "release", "create", $tag,
+              "--title", "rcua $tag",
+              "--generate-notes",
+              "--target", "${{ github.sha }}"
+            )
+            if ("${{ inputs.draft }}" -eq "true") { $ghArgs += "--draft" }
+            if ("${{ inputs.prerelease }}" -eq "true") { $ghArgs += "--prerelease" }
+            $ghArgs += $files
+            Write-Host "Creating release $tag..."
+            gh @ghArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

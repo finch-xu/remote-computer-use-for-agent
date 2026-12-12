@@ -4,7 +4,9 @@ use rcua_protocol::{
 };
 use std::net::UdpSocket;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::process::Child;
+use std::process::{Command, Stdio};
 
 /// Discover likely LAN IPv4 addresses for displaying in the Web UI / tray menu.
 pub fn detect_lan_addresses() -> Vec<String> {
