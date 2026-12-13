@@ -45,6 +45,11 @@ pub async fn handle_mcp_post(
         return StatusCode::ACCEPTED.into_response();
     };
 
+    let session = if req.method == "initialize" && state.config.read().performance.log_client {
+        state.clients.register(&req.params["clientInfo"])
+    } else {
+        None
+    };
     let response = match req.method.as_str() {
         "initialize" => ok(
             id,
@@ -146,7 +151,13 @@ pub async fn handle_mcp_post(
             e.reason = "tool_error".into()
         });
     }
-    Json(response).into_response()
+    let mut response = Json(response).into_response();
+    if let Some(key) = session {
+        response
+            .headers_mut()
+            .insert("mcp-session-id", key.parse().unwrap());
+    }
+    response
 }
 
 fn ok(id: Value, result: Value) -> JsonRpcResponse {
@@ -167,6 +178,14 @@ fn err_resp(id: Value, code: i32, message: String) -> JsonRpcResponse {
     }
 }
 
+fn image_schema() -> Value {
+    json!({"type":"object","properties":{
+    "profile":{"enum":["auto","economy","hd","original"]},
+    "max_dimension":{"type":"integer","minimum":1,"maximum":4096},
+    "target_kib":{"type":"integer","minimum":16,"maximum":8192},
+    "region":{"type":"array","items":{"type":"integer","minimum":0},"minItems":4,"maxItems":4,"description":"Crop native pixels [x,y,width,height]. Use image_info.frame_id for clicks on this crop."}
+    }})
+}
 fn mcp_tool_definitions() -> Value {
     json!([
         {
@@ -280,6 +299,7 @@ fn mcp_tool_definitions() -> Value {
                     "enable_cdp": { "type": "boolean", "default": false },
                     "cdp_port": { "type": "integer", "default": 9222 },
                     "rust_backtrace": { "type": "boolean", "default": true },
+                    "image":image_schema(),
                     "wait_for_window_ms": { "type": "integer", "default": 2500 }
                 }
             }
@@ -296,7 +316,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "gui_observe",
-            "description": "Capture the current state of a target app window (or primary display): compressed screenshot (optional 100px logical coordinate grid for GPUI/custom canvases), compact accessibility tree, and incremental app stdout/stderr logs.",
+            "description": "Capture the current state of a target app window (or primary display): compressed screenshot (optional 100px screenshot coordinate grid for GPUI/custom canvases), compact accessibility tree, and incremental app stdout/stderr logs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -305,7 +325,9 @@ fn mcp_tool_definitions() -> Value {
                     "include_screenshot": { "type": "boolean", "default": true },
                     "include_a11y": { "type": "boolean", "default": true },
                     "coordinate_grid": { "type": "boolean", "default": false },
-                    "max_width": { "type": "integer", "default": 1280 }
+                    "image":image_schema(),
+                    "since":{"type":"string","description":"Optional window accessibility diff against latest or a snapshot ID, when supported."},
+                    "max_width": { "type": "integer","description":"Legacy capture edge limit. Prefer image.max_dimension." }
                 }
             }
         },
@@ -319,6 +341,8 @@ fn mcp_tool_definitions() -> Value {
                     "app_id": { "type": "string" },
                     "window_id": { "type": "string" },
                     "actions": { "type": "array", "items": { "type": "object" } },
+                    "image":image_schema(),
+                    "frame_id":{"type":"string","description":"Pass the last image_info.frame_id when acting on screenshot pixels. Required for cropped or rescaled images."},
                     "settle_timeout_ms": { "type": "integer", "default": 1200 },
                     "include_screenshot": { "type": "boolean", "default": true },
                     "include_a11y": { "type": "boolean", "default": true },
@@ -363,6 +387,7 @@ fn mcp_tool_definitions() -> Value {
                 }
             }
         }
+
     ])
 }
 
@@ -450,14 +475,14 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
                 "type": "text",
                 "text": serde_json::to_string_pretty(&json!({
                     "app": res.app,
-                    "windows": res.windows
+                    "windows": res.windows, "image_info":res.image_info
                 }))?
             })];
             if let Some(img) = res.initial_screenshot_b64 {
                 content.push(json!({
                     "type": "image",
                     "data": img,
-                    "mimeType": "image/jpeg"
+                    "mimeType": if res.image_info.as_ref().is_some_and(|i|i.format=="png") {"image/png"}else{"image/jpeg"}
                 }));
             }
             Ok(json!({ "content": content }))
@@ -474,7 +499,7 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
                 super::logs::target(w)
             }
             let meta = json!({
-                "driver": res.driver,
+                "driver": res.driver, "image_info":res.image_info,
                 "app_alive": res.app_alive,
                 "window": res.window,
                 "a11y_tree_compact": res.a11y_tree_compact,
@@ -502,7 +527,7 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
                 super::logs::target(w)
             }
             let meta = json!({
-                "driver": res.driver,
+                "driver": res.driver, "image_info":res.image_info,
                 "actions_executed": res.actions_executed,
                 "app_alive": res.app_alive,
                 "ui_changed": res.ui_changed,
@@ -624,8 +649,26 @@ async fn forward_tool_to_peer(
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
+    let mut headers = axum::http::HeaderMap::new();
+    super::logs::update(|e| {
+        e.peer = Some(peer.name.clone());
+        for (header, value) in [
+            ("x-rcua-trace", &e.trace_id),
+            ("x-rcua-client", &e.client_name),
+            ("x-rcua-client-version", &e.client_version),
+            ("x-rcua-client-name", &e.client_id),
+            ("x-rcua-via", &e.node),
+        ] {
+            if let Some(value) = value.as_ref().filter(|s| s.is_ascii()) {
+                if let Ok(v) = value.parse::<axum::http::HeaderValue>() {
+                    headers.insert(header, v);
+                }
+            }
+        }
+    });
     let resp = client
         .post(&mcp_url)
+        .headers(headers)
         .bearer_auth(&peer.token)
         .json(&payload)
         .send()
@@ -642,6 +685,15 @@ async fn forward_tool_to_peer(
 
     let body: Value = resp.json().await?;
     if let Some(res) = body.get("result") {
+        if let Some(content) = res["content"].as_array() {
+            for part in content {
+                if part["type"] == "image" {
+                    if let Some(data) = part["data"].as_str() {
+                        super::logs::image(data)
+                    }
+                }
+            }
+        }
         Ok(res.clone())
     } else if let Some(err) = body.get("error") {
         Err(anyhow::anyhow!("Peer '{}' MCP error: {err}", peer.name))

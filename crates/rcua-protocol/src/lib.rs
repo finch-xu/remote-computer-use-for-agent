@@ -202,6 +202,10 @@ fn default_language() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeConfig {
+    #[serde(default)]
+    pub client_keys: HashMap<String, String>,
+    #[serde(default)]
+    pub performance: Performance,
     pub node_name: String,
     pub listen_host: String,
     pub listen_port: u16,
@@ -229,6 +233,7 @@ impl Default for NodeConfig {
             .unwrap_or_else(|_| format!("{}-node", std::env::consts::OS));
         Self {
             node_name: hostname,
+            client_keys: HashMap::new(),
             listen_host: "0.0.0.0".into(),
             listen_port: DEFAULT_PORT,
             auth_token: generate_auth_token(),
@@ -238,6 +243,7 @@ impl Default for NodeConfig {
             keep_awake_on_session: true,
             minimize_to_tray: true,
             policy: PolicyConfig::default(),
+            performance: Performance::default(),
             peers: Vec::new(),
         }
     }
@@ -495,6 +501,8 @@ pub struct ScriptRunResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppLaunchRequest {
+    #[serde(default)]
+    pub image: ImageOptions,
     pub program: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -537,6 +545,8 @@ pub struct WindowInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppLaunchResult {
+    #[serde(default)]
+    pub image_info: Option<ImageInfo>,
     pub app: ProcessInfo,
     pub windows: Vec<WindowInfo>,
     pub initial_screenshot_b64: Option<String>,
@@ -600,8 +610,101 @@ fn default_mouse_button() -> String {
     "left".into()
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    #[default]
+    Auto,
+    Economy,
+    Hd,
+    Original,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Performance {
+    pub profile: Profile,
+    pub max_dimension: u32,
+    pub target_kib: u32,
+    pub quality: u8,
+    pub min_quality: u8,
+    pub allow_hd: bool,
+    pub preview_quality: u8,
+    pub adaptive_preview: bool,
+    pub skip_duplicates: bool,
+    pub slow_ms: u64,
+    pub large_kib: u64,
+    pub log_client: bool,
+    pub log_bytes: bool,
+    pub log_timings: bool,
+}
+impl Default for Performance {
+    fn default() -> Self {
+        Self {
+            profile: Profile::Auto,
+            max_dimension: 1600,
+            target_kib: 200,
+            quality: 85,
+            min_quality: 75,
+            allow_hd: true,
+            preview_quality: 70,
+            adaptive_preview: true,
+            skip_duplicates: true,
+            slow_ms: 1000,
+            large_kib: 512,
+            log_client: true,
+            log_bytes: true,
+            log_timings: true,
+        }
+    }
+}
+impl Performance {
+    pub fn valid(&self) -> bool {
+        (320..=4096).contains(&self.max_dimension)
+            && (16..=8192).contains(&self.target_kib)
+            && (40..=95).contains(&self.quality)
+            && (40..=self.quality).contains(&self.min_quality)
+            && (40..=95).contains(&self.preview_quality)
+            && (1..=600000).contains(&self.slow_ms)
+            && (1..=1048576).contains(&self.large_kib)
+            && (self.allow_hd || !matches!(self.profile, Profile::Hd | Profile::Original))
+    }
+}
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImageOptions {
+    pub profile: Option<Profile>,
+    pub max_dimension: Option<u32>,
+    pub target_kib: Option<u32>,
+    // Rectangle in native capture pixels, before resizing.
+    pub region: Option<[u32; 4]>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageInfo {
+    pub profile: Profile,
+    pub format: String,
+    pub quality: Option<u8>,
+    pub bytes: usize,
+    pub width: u32,
+    pub height: u32,
+    pub original_width: Option<u32>,
+    pub original_height: Option<u32>,
+    pub frame_id: String,
+    pub region: [u32; 4],
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuiMetrics {
+    pub capture_count: u32,
+    pub image_info: Option<ImageInfo>,
+    pub timings: std::collections::BTreeMap<String, u64>,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuiObserveRequest {
+    #[serde(default)]
+    pub since: Option<String>,
+    #[serde(default)]
+    pub image: ImageOptions,
     #[serde(default)]
     pub app_id: Option<String>,
     #[serde(default)]
@@ -612,16 +715,14 @@ pub struct GuiObserveRequest {
     pub include_a11y: bool,
     #[serde(default)]
     pub coordinate_grid: bool,
-    #[serde(default = "default_image_max_width")]
-    pub max_width: u32,
-}
-
-fn default_image_max_width() -> u32 {
-    1280
+    #[serde(default)]
+    pub max_width: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuiObserveResult {
+    #[serde(default)]
+    pub image_info: Option<ImageInfo>,
     pub driver: String,
     pub app_alive: Option<bool>,
     pub window: Option<WindowInfo>,
@@ -634,6 +735,10 @@ pub struct GuiObserveResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuiActAndObserveRequest {
+    #[serde(default)]
+    pub frame_id: Option<String>,
+    #[serde(default)]
+    pub image: ImageOptions,
     #[serde(default)]
     pub app_id: Option<String>,
     #[serde(default)]
@@ -655,6 +760,8 @@ fn default_settle_ms() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuiActAndObserveResult {
+    #[serde(default)]
+    pub image_info: Option<ImageInfo>,
     pub driver: String,
     pub actions_executed: usize,
     pub app_alive: Option<bool>,
@@ -741,8 +848,23 @@ pub struct AuditEvent {
     pub highlight_point: Option<(i32, i32)>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RequestEntry {
+    pub credential: Option<String>,
+    pub client_name: Option<String>,
+    pub client_version: Option<String>,
+    pub client_id: Option<String>,
+    pub trace_id: Option<String>,
+    pub node: Option<String>,
+    pub peer: Option<String>,
+    pub via: Option<String>,
+    pub http_status: Option<u16>,
+    pub request_bytes: Option<u64>,
+    pub response_bytes: Option<u64>,
+    pub image_bytes: Option<u64>,
+    pub image_base64_bytes: Option<u64>,
+    pub gui: Option<GuiMetrics>,
     pub id: String,
     pub timestamp: i64,
     pub source: String,
@@ -765,7 +887,7 @@ pub enum MonitorWsMessage {
         item: AuditEvent,
     },
     Request {
-        item: RequestEntry,
+        item: Box<RequestEntry>,
     },
     PreviewStatus {
         status: String,

@@ -6,8 +6,20 @@ import { Dialog, ErrorText } from '../components/ui';
 import type { RcuaApi } from '../api';
 import type { RequestEntry } from '../types';
 
+export function bytes(n?: number) {
+  if (n == null) return '—';
+  const i = Math.min(4, Math.floor(Math.log2(Math.max(1, n)) / 10));
+  return (n / 1024 ** i).toFixed(i ? 1 : 0) + ' ' + ['B', 'KiB', 'MiB', 'GiB', 'TiB'][i];
+}
+
+function csvCell(value: unknown) {
+  const text = value == null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
+  return '"' + (/^\s*[=+@-]/.test(text) ? "'" : '') + text.replaceAll('"', '""') + '"';
+}
+
 export function RequestDetail({ entry: r, close }: { entry: RequestEntry; close: () => void }) {
   const { t } = useTranslation();
+  const img = r.gui?.image_info;
   const [copied, setCopied] = useState(false);
   return (
     <Dialog title={t('logs.detail')} close={close}>
@@ -32,6 +44,77 @@ export function RequestDetail({ entry: r, close }: { entry: RequestEntry; close:
       <p>
         {r.source} · {r.origin} · {r.target || '—'}
       </p>
+      <dl className="request-info">
+        {r.credential && (
+          <>
+            <dt>{t('perf.key')}</dt>
+            <dd>{r.credential}</dd>
+          </>
+        )}
+        <dt>{t('logs.client')}</dt>
+        <dd>
+          {[r.client_name, r.client_version, r.client_id].filter(Boolean).join(' · ') || '—'}
+        </dd>
+        <dt>{t('logs.node')}</dt>
+        <dd>{[r.via, r.node, r.peer].filter(Boolean).join(' → ') || '—'}</dd>
+        <dt>Trace ID</dt>
+        <dd>{r.trace_id || '—'}</dd>
+        <dt>HTTP</dt>
+        <dd>{r.http_status || '—'}</dd>
+        <dt>{t('logs.received')}</dt>
+        <dd>{bytes(r.request_bytes)}</dd>
+        <dt>{t('logs.sent')}</dt>
+        <dd>{bytes(r.response_bytes)}</dd>
+        {r.image_bytes != null && (
+          <>
+            <dt>{t('logs.image')}</dt>
+            <dd>{bytes(r.image_bytes)}</dd>
+            <dt>Base64</dt>
+            <dd>
+              {bytes(r.image_base64_bytes)}{' '}
+              {r.response_bytes
+                ? ' · ' + ((100 * (r.image_base64_bytes || 0)) / r.response_bytes).toFixed(1) + '%'
+                : ''}
+            </dd>
+          </>
+        )}
+        {r.gui && (
+          <>
+            <dt>{t('logs.captures')}</dt>
+            <dd>{r.gui.capture_count}</dd>
+          </>
+        )}
+        {img && (
+          <>
+            <dt>{t('perf.profile')}</dt>
+            <dd>
+              {t('perf.' + img.profile)} · {img.format.toUpperCase()} {img.quality ? 'Q' + img.quality : ''}
+            </dd>
+            <dt>{t('logs.dimensions')}</dt>
+            <dd>
+              {img.original_width ? img.original_width + '×' + img.original_height + ' → ' : ''}
+              {img.width}×{img.height} px
+            </dd>
+            <dt>{t('logs.region')}</dt>
+            <dd>{img.region.join(', ')}</dd>
+          </>
+        )}
+      </dl>
+      {r.gui && Object.keys(r.gui.timings).length > 0 && (
+        <section>
+          <h3>{t('logs.timings')}</h3>
+          {Object.entries({
+            ...r.gui.timings,
+            other: Math.max(0, r.duration - Object.values(r.gui.timings).reduce((a, b) => a + b, 0)),
+          }).map(([k, v]) => (
+            <div className="phase" key={k}>
+              <span>{t('phase.' + k)}</span>
+              <progress max={Math.max(1, r.duration)} value={v} />
+              <span>{v} ms</span>
+            </div>
+          ))}
+        </section>
+      )}
       {r.reason && <code className="danger">{r.reason}</code>}
       {r.actions.length > 0 && (
         <ol>
@@ -79,13 +162,7 @@ async function download(api: RcuaApi, filter: Record<string, string>, format: st
     const { items } = await api.requests({ ...filter, until, page: String(i), limit: '500' });
     for (const r of items) {
       if (csv && !chunks.length) chunks.push('\uFEFF' + Object.keys(r).join(',') + '\r\n');
-      chunks.push(
-        csv
-          ? Object.values(r)
-              .map((v) => '"' + String(v).replaceAll('"', '""') + '"')
-              .join(',') + '\r\n'
-          : JSON.stringify(r) + '\n'
-      );
+      chunks.push(csv ? Object.values(r).map(csvCell).join(',') + '\r\n' : JSON.stringify(r) + '\n');
     }
     if (items.length < 500) break;
   }
@@ -101,7 +178,18 @@ export default function Requests({ api }: { api: RcuaApi }) {
   const { t } = useTranslation();
   const [selected, select] = useState<RequestEntry>();
   const [format, setFormat] = useState('jsonl');
-  const [filter, setFilter] = useState({ q: '', source: '', status: '', hours: '24' });
+  const [filter, setFilter] = useState({
+    q: '',
+    client: '',
+    origin: '',
+    node: '',
+    tool: '',
+    kind: '',
+    sort: '',
+    source: '',
+    status: '',
+    hours: '24',
+  });
   const [page, setPage] = useState(0);
   const [now, refresh] = useState(Date.now);
   const change = (key: string, value: string) => {
@@ -141,7 +229,7 @@ export default function Requests({ api }: { api: RcuaApi }) {
         </div>
       </div>
       <div className="request-stats">
-        {['total', 'success', 'avg', 'blocked'].map((key, i) => (
+        {['total', 'success', 'avg', 'p95', 'received', 'sent'].map((key, i) => (
           <div className="panel" key={key}>
             <small className="muted">{t('logs.' + key)}</small>
             <h1>
@@ -150,7 +238,9 @@ export default function Requests({ api }: { api: RcuaApi }) {
                     stats.total,
                     stats.total ? ((stats.success * 100) / stats.total).toFixed(1) + '%' : '—',
                     stats.avg == null ? '—' : Math.round(stats.avg) + ' ms',
-                    stats.blocked,
+                    stats.p95 == null ? '—' : stats.p95 + ' ms',
+                    bytes(stats.received),
+                    bytes(stats.sent),
                   ][i]
                 : '—'}
             </h1>
@@ -170,6 +260,8 @@ export default function Requests({ api }: { api: RcuaApi }) {
             hours: ['1', '24', '168', '720', '0'],
             source: ['', 'REST', 'MCP', 'Peer', 'Desktop'],
             status: ['', 'ok', 'blocked', 'failed'],
+            kind: ['', 'images', 'noImages', 'slow', 'large'],
+            sort: ['', 'duration', 'received', 'sent'],
           }).map(([key, values]) => (
             <select
               key={key}
@@ -195,26 +287,62 @@ export default function Requests({ api }: { api: RcuaApi }) {
             <RefreshCw />
           </button>
         </div>
+        <details className="log-filters">
+          <summary>{t('logs.filters')}</summary>
+          <div className="actions">
+            {(['client', 'origin', 'node', 'tool'] as const).map((k) => (
+              <input
+                key={k}
+                type="search"
+                aria-label={t('logs.' + k)}
+                placeholder={t('logs.' + k)}
+                value={filter[k]}
+                onChange={(e) => change(k, e.target.value)}
+              />
+            ))}
+          </div>
+        </details>
         <ErrorText error={query.error || save.error} />
         <div className="overflow-x-auto">
           <table className="request-table">
             <thead>
               <tr>
-                {['time', 'operation', 'sourceLabel', 'target', 'duration', 'result'].map((k) => (
-                  <th key={k}>{t('logs.' + k)}</th>
-                ))}
+                {['time', 'client', 'operation', 'target', 'duration', 'received', 'sent', 'result'].map(
+                  (k) => (
+                    <th key={k}>{t('logs.' + k)}</th>
+                  )
+                )}
               </tr>
             </thead>
             <tbody>
               {query.data?.items.map((r) => (
                 <tr key={r.id} onClick={() => select(r)}>
-                  <td>{new Date(r.timestamp).toLocaleString()}</td>
+                  <td>
+                    {new Date(r.timestamp).toLocaleTimeString()}
+                    <small>{new Date(r.timestamp).toLocaleDateString()}</small>
+                  </td>
+                  <td>
+                    {r.credential || r.client_name || r.source}
+                    <small>{r.origin || '—'}</small>
+                  </td>
                   <td>
                     <button onClick={() => select(r)}>{r.operation}</button>
+                    <small>
+                      {r.source} · {r.peer || r.node || '—'}
+                    </small>
                   </td>
-                  <td>{r.source}</td>
+
                   <td>{r.target || '—'}</td>
                   <td>{r.duration} ms</td>
+                  <td>{bytes(r.request_bytes)}</td>
+                  <td>
+                    {bytes(r.response_bytes)}
+                    {r.image_bytes != null && (
+                      <small>
+                        {t('logs.image')} {bytes(r.image_bytes)}
+                      </small>
+                    )}
+                  </td>
                   <td>
                     <span
                       className={

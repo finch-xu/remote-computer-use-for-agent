@@ -3803,6 +3803,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3864,8 +3865,10 @@ version = "0.1.3"
 dependencies = [
  "anyhow",
  "axum",
+ "blake3",
  "chrono",
  "futures-util",
+ "http-body",
  "mdns-sd",
  "parking_lot",
  "rcua-gui",

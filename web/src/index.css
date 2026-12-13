@@ -148,7 +148,7 @@ dialog .actions { justify-content: flex-end; }
   .panel-head { padding: 12px; }
 }
 
-.request-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
+.request-stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(136px,1fr)); gap:12px; }
 .request-stats .panel { padding:14px 18px; font-variant-numeric:tabular-nums; }
 .request-table { width:100%; font-size:13px; text-align:left; white-space:nowrap; font-variant-numeric:tabular-nums; }
 .request-table :is(th,td) { padding:12px; border-block:1px solid var(--border); }
@@ -157,3 +157,15 @@ dialog .actions { justify-content: flex-end; }
 .request-table button { color:var(--accent); font-family:ui-monospace,monospace; }
 @media(max-width:700px){ .request-stats { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 nav .update-dot { position: absolute; right: 7px; top: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+
+.request-stats h1 { font-size:clamp(16px,1.6vw,22px); white-space:nowrap; }
+.request-table small { display:block; color:var(--muted); margin-top:4px; }
+.request-info { display:grid; grid-template-columns:auto minmax(0,1fr); gap:9px 16px; }
+.request-info dt, .log-filters summary { color:var(--muted); }
+.request-info dd, .phase { text-align:right; font-variant-numeric:tabular-nums; }
+.phase { display:grid; grid-template-columns:1fr 1fr 76px; align-items:center; gap:10px; margin-top:8px; }
+.phase span:first-child { text-align:left; }
+.phase progress { width:100%; height:8px; accent-color:var(--accent); }
+.log-filters { padding:0 18px 12px; }
+.log-filters summary { cursor:pointer; font-size:13px; }
+.log-filters input { flex:1; min-width:120px; margin-top:8px; }

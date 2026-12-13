@@ -1,4 +1,5 @@
 pub mod config;
+mod identity;
 mod logs;
 pub mod mcp;
 pub mod mdns;
@@ -52,6 +53,7 @@ struct CachedHostProbes {
 
 #[derive(Clone)]
 pub struct AppState {
+    clients: identity::Clients,
     logs: logs::Logs,
     pub config: Arc<RwLock<NodeConfig>>,
     pub config_path: Arc<PathBuf>,
@@ -73,6 +75,7 @@ impl AppState {
             processes.clone(),
             cfg.cua_driver_path.as_deref(),
         );
+        gui.configure(cfg.performance);
         let discovery = LanDiscovery::start(&cfg.node_name, cfg.listen_port);
         let (events_tx, _) = broadcast::channel(128);
         let keep_awake = if cfg.keep_awake_on_session {
@@ -82,6 +85,7 @@ impl AppState {
         };
 
         Self {
+            clients: Default::default(),
             logs: logs::Logs::open(
                 &config_path.with_extension("requests.sqlite3"),
                 events_tx.clone(),
@@ -120,6 +124,9 @@ impl AppState {
         let (frames_captured, flight_record_mime, flight_record_b64) =
             self.gui.build_flight_record_filmstrip();
 
+        if let Some(data) = &flight_record_b64 {
+            logs::image(data);
+        }
         Ok(CrashSummaryResponse {
             proc_id: proc_id.to_string(),
             running: logs_resp.running,
@@ -180,12 +187,20 @@ impl AppState {
     }
 
     pub fn update_config(&self, mut next: NodeConfig) -> Result<NodeConfig> {
+        let mut current = self.config.write();
         if next.auth_token.trim().is_empty() {
-            next.auth_token = self.config.read().auth_token.clone();
+            next.auth_token = current.auth_token.clone();
         }
+        anyhow::ensure!(next.performance.valid(), "Invalid performance settings");
+        next.client_keys = if next.auth_token == current.auth_token {
+            current.client_keys.clone()
+        } else {
+            Default::default()
+        };
         config::save_config(&next, &self.config_path)?;
+        self.gui.configure(next.performance);
         self.policy.update_policy(next.policy.clone());
-        if self.config.read().cua_driver_path != next.cua_driver_path {
+        if current.cua_driver_path != next.cua_driver_path {
             self.gui.reload(next.cua_driver_path.as_deref());
         }
         {
@@ -196,7 +211,7 @@ impl AppState {
                 *ka = None;
             }
         }
-        *self.config.write() = next.clone();
+        *current = next.clone();
         Ok(next)
     }
 
@@ -220,8 +235,11 @@ impl AppState {
     pub async fn run_script(&self, req: ScriptRunRequest) -> Result<ScriptRunResult> {
         let cfg = self.config.read().clone();
         let local_api = format!("http://127.0.0.1:{}", cfg.listen_port);
+        let token = identity::ACCESS
+            .try_with(|(_, token)| token.clone())
+            .unwrap_or(cfg.auth_token);
         self.processes
-            .run_script(req, &local_api, Some(&cfg.auth_token))
+            .run_script(req, &local_api, Some(&token))
             .await
     }
 
@@ -244,7 +262,9 @@ impl AppState {
                 include_screenshot: true,
                 include_a11y: false,
                 coordinate_grid: false,
-                max_width: 1280,
+                max_width: None,
+                image: req.image,
+                since: None,
             })
             .await
             .ok();
@@ -252,6 +272,7 @@ impl AppState {
         Ok(AppLaunchResult {
             app,
             windows,
+            image_info: obs.as_ref().and_then(|o| o.image_info.clone()),
             initial_screenshot_b64: obs.and_then(|o| o.screenshot_b64),
         })
     }
@@ -316,6 +337,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mcp", post(mcp::handle_mcp_post))
         .route("/api/node/info", get(api_node_info))
         .route("/api/config", get(api_get_config).put(api_put_config))
+        .route(
+            "/api/config/client-keys",
+            post(identity::issue).delete(identity::revoke),
+        )
         .route("/api/config/rotate-token", post(api_rotate_token))
         .route("/api/permissions", get(api_permissions))
         .route("/api/permissions/grant", post(api_permissions_grant))
@@ -360,7 +385,11 @@ pub fn build_router(state: AppState) -> Router {
             CorsLayer::new()
                 .allow_origin(Any)
                 .allow_methods(Any)
-                .allow_headers(Any),
+                .allow_headers(Any)
+                .expose_headers([
+                    header::HeaderName::from_static("mcp-session-id"),
+                    header::HeaderName::from_static("x-rcua-trace"),
+                ]),
         )
         .with_state(state)
 }
@@ -419,7 +448,43 @@ async fn auth_middleware(
     if header_ok || query_ok {
         Ok(logs::track(req, next, &state).await)
     } else {
-        Err(StatusCode::UNAUTHORIZED)
+        let route = req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .map(|p| p.as_str())
+            .unwrap_or("");
+        if !matches!(route, "/mcp" | "/api/node/info" | "/api/scripts/run")
+            && ![
+                "/api/gui/",
+                "/api/apps/",
+                "/api/processes/",
+                "/api/sync/",
+                "/api/debug/",
+                "/api/fs/",
+            ]
+            .iter()
+            .any(|prefix| route.starts_with(prefix))
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let token = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "))
+            .ok_or(StatusCode::UNAUTHORIZED)?
+            .to_owned();
+        let hash = identity::digest(&expected, &token);
+        let name = state
+            .config
+            .read()
+            .client_keys
+            .iter()
+            .find(|(_, d)| **d == hash)
+            .map(|(name, _)| name.clone())
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        Ok(identity::ACCESS
+            .scope((name, token), logs::track(req, next, &state))
+            .await)
     }
 }
 
@@ -850,11 +915,15 @@ async fn handle_monitor_ws(mut socket: WebSocket, state: AppState, q: PreviewQue
         640 | 1280 | 1600 => q.size,
         _ => 960,
     };
+    let mut previous = None;
+    let mut unchanged = 0_u32;
+    let mut next_capture = Instant::now();
     // Keep receiving control events even when the driver is slow.
     let mut pending = None;
     loop {
         tokio::select! {
             _ = interval.tick(), if mode!="off" && pending.is_none() => {
+                if Instant::now()<next_capture {continue;}
                 pending=Some(Box::pin(state.gui.preview(mode,q.pid,&q.window,size)));
             }
             result=async {pending.as_mut().unwrap().await}, if pending.is_some()=>{
@@ -864,10 +933,26 @@ async fn handle_monitor_ws(mut socket: WebSocket, state: AppState, q: PreviewQue
                     Err("busy")=>continue,
                     Err(status)=>MonitorWsMessage::PreviewStatus{status:status.into()}
                 };
+                let cfg=state.config.read().performance;
+                if let MonitorWsMessage::Frame{window,data_b64,highlight_point,..}=&msg {
+                    let key=(serde_json::to_string(window).unwrap(),*highlight_point);
+                    let duplicate=previous.as_ref().is_some_and(|(last,bytes):&(_,String)|last==&key && bytes==data_b64);
+                    unchanged=if duplicate {unchanged.saturating_add(1)}else{0};
+                    if cfg.adaptive_preview && unchanged>=3 {
+                        next_capture=Instant::now()+Duration::from_millis(if unchanged>=6{4750}else{2750});
+                    }
+                    if duplicate && cfg.skip_duplicates {
+                        if socket.send(Message::Ping(Default::default())).await.is_err(){break;}
+                        continue;
+                    }
+                    previous=Some((key,data_b64.clone()));
+                }else{previous=None;unchanged=0;}
                 if socket.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await.is_err(){break}
             }
             event = rx.recv() => {
                 let Ok(ev)=event else {break};
+                if matches!(ev,MonitorWsMessage::StateChanged{..}){previous=None;}
+                if matches!(ev,MonitorWsMessage::Request{ref item} if item.operation.starts_with("gui_")) || matches!(ev,MonitorWsMessage::StateChanged{..}) {next_capture=Instant::now();unchanged=0;}
                 if let Ok(text) = serde_json::to_string(&ev) {
                     if socket.send(Message::Text(text.into())).await.is_err() {
                         break;

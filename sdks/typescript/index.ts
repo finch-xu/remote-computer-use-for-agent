@@ -5,6 +5,15 @@
 export interface RcuaClientOptions {
   url?: string;
   token?: string;
+  clientName?: string;
+  clientVersion?: string;
+}
+
+export interface ImageOptions {
+  profile?: "auto" | "economy" | "hd" | "original";
+  max_dimension?: number;
+  target_kib?: number;
+  region?: [number, number, number, number];
 }
 
 export type GuiAction =
@@ -21,7 +30,7 @@ export class RcuaClient {
   private baseUrl: string;
   private token: string;
 
-  constructor(opts: RcuaClientOptions = {}) {
+  constructor(private opts: RcuaClientOptions = {}) {
     const env = typeof process !== "undefined" ? process.env : {};
     this.baseUrl = (opts.url || env.RCUA_LOCAL_API || "http://127.0.0.1:9527").replace(/\/+$/, "");
     this.token = opts.token || env.RCUA_SCRIPT_TOKEN || env.RCUA_TOKEN || "";
@@ -32,6 +41,9 @@ export class RcuaClient {
       method,
       headers: {
         "Content-Type": "application/json",
+        "X-RCUA-Client": "TypeScript SDK",
+        "X-RCUA-Client-Name": this.opts.clientName ?? "",
+        "X-RCUA-Client-Version": this.opts.clientVersion ?? "",
         Authorization: `Bearer ${this.token}`,
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -65,9 +77,11 @@ export class RcuaClient {
     args?: string[];
     enableCdp?: boolean;
     cdpPort?: number;
+    image?: ImageOptions;
     waitForWindowMs?: number;
   }) {
     return this.request("POST", "/api/apps/launch", {
+      image: opts.image,
       program: opts.program,
       cwd: opts.cwd,
       args: opts.args ?? [],
@@ -96,6 +110,8 @@ export class RcuaClient {
     windowId?: string;
     includeScreenshot?: boolean;
     includeA11y?: boolean;
+    image?: ImageOptions;
+    since?: string;
     coordinateGrid?: boolean;
   } = {}) {
     return this.request("POST", "/api/gui/observe", {
@@ -103,6 +119,8 @@ export class RcuaClient {
       window_id: opts.windowId,
       include_screenshot: opts.includeScreenshot ?? true,
       include_a11y: opts.includeA11y ?? true,
+      image: opts.image,
+      since: opts.since,
       coordinate_grid: opts.coordinateGrid ?? false,
     });
   }
@@ -112,11 +130,15 @@ export class RcuaClient {
     opts: {
       appId?: string;
       windowId?: string;
+      image?: ImageOptions;
+      frameId?: string;
       includeScreenshot?: boolean;
       includeA11y?: boolean;
     } = {}
   ) {
     return this.request("POST", "/api/gui/act", {
+      image: opts.image,
+      frame_id: opts.frameId,
       actions,
       app_id: opts.appId,
       window_id: opts.windowId,

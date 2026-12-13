@@ -1,11 +1,15 @@
+mod imaging;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use base64::Engine;
 use image::{imageops::FilterType, DynamicImage, ImageFormat, Rgba, RgbaImage};
+pub use imaging::measure;
+use imaging::{phase, Plan};
 use parking_lot::RwLock;
 use rcua_platform::resolve_cua_driver_binary;
 use rcua_policy::PolicyEngine;
 use rcua_process::ProcessManager;
+use rcua_protocol::Performance;
 use rcua_protocol::{
     GuiActAndObserveRequest, GuiActAndObserveResult, GuiAction, GuiObserveRequest,
     GuiObserveResult, GuiWaitCondition, GuiWaitRequest, GuiWaitResult, WindowBounds, WindowInfo,
@@ -49,6 +53,15 @@ pub trait GuiDriver: Send + Sync {
         window: Option<&WindowInfo>,
         max_dimension: u32,
     ) -> Result<(RgbaImage, Option<WindowInfo>)>;
+    async fn preview_image(
+        &self,
+        window: Option<&WindowInfo>,
+        size: u32,
+        quality: u8,
+    ) -> Result<(String, String, u32, u32)> {
+        let (img, _) = self.capture_rgba(window, size).await?;
+        tokio::task::spawn_blocking(move || encode_jpeg_preview(img, size, quality)).await?
+    }
     async fn accessibility_tree(&self, window: Option<&WindowInfo>) -> Result<Option<String>>;
     async fn perform_action(
         &self,
@@ -133,6 +146,7 @@ impl GuiDriver for UnavailableCuaDriver {
 }
 
 struct CuaMcpSession {
+    tools: Value,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -173,6 +187,7 @@ impl CuaMcpSession {
         }
 
         let mut session = Self {
+            tools: Value::Null,
             child,
             stdin,
             stdout: BufReader::new(stdout),
@@ -204,7 +219,16 @@ impl CuaMcpSession {
             "method": "notifications/initialized",
             "params": {}
         });
-        let _ = session.send_json(&notif).await;
+        session.send_json(&notif).await?;
+        let id = next_id.fetch_add(1, Ordering::Relaxed);
+        session
+            .send_json(&json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}))
+            .await?;
+        let mut response = session.read_response_for_id(id).await?;
+        session.tools = response
+            .pointer_mut("/result/tools")
+            .map(Value::take)
+            .unwrap_or_default();
         tracing::info!(
             "Initialized persistent cua-driver MCP sidecar: {}",
             binary.display()
@@ -267,6 +291,7 @@ impl CuaMcpSession {
 /// Keeping a single child process alive preserves `element_token` snapshots, session state,
 /// and the background agent cursor overlay while avoiding per-call process spawn overhead.
 struct CuaMcpClient {
+    preview: bool,
     binary: PathBuf,
     next_id: AtomicU64,
     session: AsyncMutex<Option<CuaMcpSession>>,
@@ -276,6 +301,7 @@ impl CuaMcpClient {
     fn new(binary: PathBuf) -> Self {
         Self {
             binary,
+            preview: false,
             next_id: AtomicU64::new(1),
             session: AsyncMutex::new(None),
         }
@@ -295,6 +321,48 @@ impl CuaMcpClient {
                 *guard = Some(spawned);
             }
 
+            let mut arguments = arguments.clone();
+            if self.preview && arguments.get("session").is_some() {
+                arguments["session"] = json!("rcua-preview");
+            }
+            if matches!(tool, "get_window_state" | "get_desktop_state") {
+                let schema = guard
+                    .as_ref()
+                    .unwrap()
+                    .tools
+                    .as_array()
+                    .and_then(|list| list.iter().find(|v| v["name"] == tool))
+                    .and_then(|v| v.pointer("/inputSchema/properties"));
+                let supports = |key: &str| schema.is_some_and(|s| s.get(key).is_some());
+                if !supports("include_screenshot") {
+                    arguments
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("include_screenshot");
+                }
+                if tool == "get_window_state"
+                    && arguments["include_accessibility_tree"] == true
+                    && supports("since")
+                {
+                    if let Ok(value) = imaging::SINCE.try_with(Clone::clone) {
+                        arguments["since"] = json!(value);
+                    }
+                }
+                if !(supports("screenshot_format") && supports("screenshot_quality")) {
+                    let args = arguments.as_object_mut().unwrap();
+                    args.remove("screenshot_format");
+                    args.remove("screenshot_quality");
+                }
+                if self.preview
+                    && arguments["include_accessibility_tree"] == false
+                    && supports("display_only")
+                {
+                    arguments["display_only"] = json!(true);
+                }
+                if arguments["include_screenshot"] != false {
+                    imaging::captured();
+                }
+            }
             let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let req = json!({
                 "jsonrpc": "2.0",
@@ -314,11 +382,22 @@ impl CuaMcpClient {
             .await;
 
             match call_res {
-                Ok(Ok(resp)) => {
+                Ok(Ok(mut resp)) => {
                     if let Some(err) = resp.get("error") {
                         return Err(anyhow!("cua-driver MCP error calling '{tool}': {err}"));
                     }
-                    let result = resp.get("result").cloned().unwrap_or(Value::Null);
+                    let result = resp.get_mut("result").map(Value::take).unwrap_or_default();
+                    if !self.preview
+                        && matches!(tool, "get_desktop_state" | "get_window_state")
+                        && arguments["include_screenshot"] != false
+                    {
+                        let meta = &result["structuredContent"];
+                        let dims = meta["screenshot_original_width"]
+                            .as_u64()
+                            .zip(meta["screenshot_original_height"].as_u64());
+                        let _ = imaging::NATIVE
+                            .try_with(|cell| cell.set(dims.map(|(w, h)| (w as u32, h as u32))));
+                    }
                     if result.get("isError").and_then(Value::as_bool) == Some(true) {
                         let msg =
                             extract_text_content(&result).unwrap_or_else(|| result.to_string());
@@ -389,6 +468,13 @@ impl CuaDriverAdapter {
         include_a11y: bool,
         max_dimension: u32,
     ) -> Result<RawObservation> {
+        if !include_screenshot && !include_a11y {
+            return Ok(RawObservation {
+                image: None,
+                a11y_tree: None,
+                window: window.cloned(),
+            });
+        }
         if let Some(win) = window {
             let wid = parse_window_id(&win.window_id)?;
             let mut args = json!({
@@ -396,10 +482,9 @@ impl CuaDriverAdapter {
                 "pid": win.pid,
                 "window_id": wid,
                 "include_accessibility_tree": include_a11y,
+                "include_screenshot":include_screenshot,
             });
-            if max_dimension > 0 {
-                args["max_image_dimension"] = json!(max_dimension);
-            }
+            args["max_image_dimension"] = json!(max_dimension);
             let result = self.client.call_tool("get_window_state", args).await?;
             let image = if include_screenshot {
                 extract_image_rgba(&result)?
@@ -422,9 +507,7 @@ impl CuaDriverAdapter {
             let mut args = json!({
                 "session": CUA_SESSION_NAME,
             });
-            if max_dimension > 0 {
-                args["max_image_dimension"] = json!(max_dimension);
-            }
+            args["max_image_dimension"] = json!(max_dimension);
             let result = self.client.call_tool("get_desktop_state", args).await?;
             extract_image_rgba(&result)?
         } else {
@@ -559,6 +642,40 @@ impl GuiDriver for CuaDriverAdapter {
         Ok((img, obs.window))
     }
 
+    async fn preview_image(
+        &self,
+        window: Option<&WindowInfo>,
+        size: u32,
+        quality: u8,
+    ) -> Result<(String, String, u32, u32)> {
+        let mut args = json!({"session":CUA_SESSION_NAME,"max_image_dimension":size,"screenshot_format":"jpeg","screenshot_quality":quality});
+        let tool = if let Some(w) = window {
+            args["pid"] = json!(w.pid);
+            args["window_id"] = json!(parse_window_id(&w.window_id)?);
+            args["include_accessibility_tree"] = json!(false);
+            "get_window_state"
+        } else {
+            "get_desktop_state"
+        };
+        let result = self.client.call_tool(tool, args).await?;
+        tokio::task::spawn_blocking(move || {
+            let data = result["content"]
+                .as_array()
+                .and_then(|parts| parts.iter().find(|v| v["type"] == "image"))
+                .and_then(|v| v["data"].as_str())
+                .ok_or_else(|| anyhow!("Preview image missing"))?;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+            let reader = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format()?;
+            if reader.format() == Some(ImageFormat::Jpeg) {
+                let (w, h) = reader.into_dimensions()?;
+                if w.max(h) <= size {
+                    return Ok(("image/jpeg".into(), data.into(), w, h));
+                }
+            }
+            encode_jpeg_preview(image::load_from_memory(&bytes)?.to_rgba8(), size, quality)
+        })
+        .await?
+    }
     async fn accessibility_tree(&self, window: Option<&WindowInfo>) -> Result<Option<String>> {
         if window.is_none() {
             return Ok(None);
@@ -809,6 +926,11 @@ impl GuiDriver for CuaDriverAdapter {
     }
 }
 
+struct PreviewCache {
+    key: (imaging::Target, u32, u8),
+    at: Instant,
+    encoded: (String, String, u32, u32),
+}
 #[derive(Clone)]
 struct Followed {
     window: WindowInfo,
@@ -820,6 +942,10 @@ struct Followed {
 /// and the hot-reloadable `cua-driver` background engine.
 #[derive(Clone)]
 pub struct GuiEngine {
+    performance: Arc<RwLock<Performance>>,
+    operation: Arc<AsyncMutex<()>>,
+    frame: Arc<RwLock<Option<imaging::Frame>>>,
+    cached_preview: Arc<RwLock<Option<PreviewCache>>>,
     policy: Arc<PolicyEngine>,
     processes: ProcessManager,
     driver: Arc<RwLock<Arc<dyn GuiDriver>>>,
@@ -835,11 +961,15 @@ impl GuiEngine {
         processes: ProcessManager,
         configured_cua_path: Option<&str>,
     ) -> Self {
-        let preview_driver = build_cua_driver(Arc::clone(&policy), configured_cua_path);
-        let driver = build_cua_driver(Arc::clone(&policy), configured_cua_path);
+        let preview_driver = build_cua_driver(Arc::clone(&policy), configured_cua_path, true);
+        let driver = build_cua_driver(Arc::clone(&policy), configured_cua_path, false);
         Self {
             policy,
             processes,
+            performance: Default::default(),
+            operation: Default::default(),
+            frame: Default::default(),
+            cached_preview: Default::default(),
             followed: Default::default(),
             preview_lock: Default::default(),
             preview_driver: Arc::new(RwLock::new(preview_driver)),
@@ -852,9 +982,11 @@ impl GuiEngine {
 
     /// Hot-reload the `cua-driver` backend (for example after updating `cua_driver_path` or installing the binary).
     pub fn reload(&self, configured_cua_path: Option<&str>) {
-        let next = build_cua_driver(Arc::clone(&self.policy), configured_cua_path);
+        let next = build_cua_driver(Arc::clone(&self.policy), configured_cua_path, false);
         *self.driver.write() = next;
-        *self.preview_driver.write() = build_cua_driver(self.policy.clone(), configured_cua_path);
+        *self.preview_driver.write() =
+            build_cua_driver(self.policy.clone(), configured_cua_path, true);
+        *self.frame.write() = None;
         self.clear_preview();
     }
 
@@ -863,9 +995,14 @@ impl GuiEngine {
     }
 
     fn record_flight_frame(&self, img: &RgbaImage) {
-        let thumb = DynamicImage::ImageRgba8(img.clone())
-            .resize(480, 300, FilterType::Triangle)
-            .to_rgba8();
+        let ratio = (480.0 / img.width() as f64)
+            .min(300.0 / img.height() as f64)
+            .min(1.0);
+        let thumb = image::imageops::thumbnail(
+            img,
+            (img.width() as f64 * ratio).round().max(1.0) as u32,
+            (img.height() as f64 * ratio).round().max(1.0) as u32,
+        );
         let mut ring = self.flight_frames.write();
         if ring.len() >= FLIGHT_RECORDER_MAX_FRAMES {
             ring.pop_front();
@@ -906,7 +1043,7 @@ impl GuiEngine {
 
     pub async fn wait_for(&self, req: GuiWaitRequest) -> Result<GuiWaitResult> {
         self.policy.ensure_active()?;
-        let driver = self.current_driver();
+        let driver = self.preview_driver.read().clone();
         let started = Instant::now();
         let deadline = started + Duration::from_millis(req.timeout_ms.clamp(200, 30_000));
         let mut prev_img: Option<RgbaImage> = None;
@@ -934,7 +1071,7 @@ impl GuiEngine {
                     }
                 }
                 GuiWaitCondition::VisualStable => {
-                    if let Ok((img, resolved)) = driver.capture_rgba(win.as_ref(), 1280).await {
+                    if let Ok((img, resolved)) = driver.capture_rgba(win.as_ref(), 640).await {
                         if let Some(prev) = &prev_img {
                             if compute_visual_diff_ratio(prev, &img) < 0.001 {
                                 stable_streak += 1;
@@ -992,44 +1129,37 @@ impl GuiEngine {
     }
 
     pub async fn observe(&self, req: GuiObserveRequest) -> Result<GuiObserveResult> {
+        let queued = Instant::now();
+        let _lock = self.operation.lock().await;
+        phase("queue", queued);
         self.policy.ensure_active()?;
         let driver = self.current_driver();
         let target_window = self
             .resolve_target_window(req.app_id.as_deref(), req.window_id.as_deref())
             .await?;
 
-        let raw = driver
-            .observe_raw(
-                target_window.as_ref(),
-                req.include_screenshot,
-                req.include_a11y,
-                req.max_width,
-            )
-            .await?;
+        let plan = Plan::new(*self.performance.read(), req.image, req.max_width)?;
 
+        let start = Instant::now();
+        if req.include_screenshot {
+            *self.frame.write() = None;
+        }
+        let read = driver.observe_raw(
+            target_window.as_ref(),
+            req.include_screenshot,
+            req.include_a11y,
+            plan.capture_edge(),
+        );
+        let raw = match req.since {
+            Some(since) => imaging::SINCE.scope(since, read).await?,
+            None => read.await?,
+        };
+        phase("observe", start);
         let resolved_win = raw.window.or(target_window);
         self.follow(resolved_win.as_ref(), None);
-        let (screenshot_mime, screenshot_b64) = if req.include_screenshot {
-            if let Some(mut img) = raw.image {
-                self.record_flight_frame(&img);
-                if req.coordinate_grid {
-                    draw_coordinate_grid(
-                        &mut img,
-                        resolved_win
-                            .as_ref()
-                            .map(|w| w.bounds.scale_factor)
-                            .unwrap_or(1.0),
-                    );
-                }
-                let (mime, b64) = encode_compact_image(&img, req.max_width)?;
-                (Some(mime), Some(b64))
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-
+        let (screenshot_mime, screenshot_b64, image_info) = self
+            .output(raw.image, resolved_win.as_ref(), plan, req.coordinate_grid)
+            .await?;
         let (app_alive, logs_delta, panic_summary) = match req.app_id.as_deref() {
             Some(id) => self.processes.take_observe_logs_delta(id),
             None => (None, Vec::new(), None),
@@ -1039,6 +1169,7 @@ impl GuiEngine {
             driver: driver.name().to_string(),
             app_alive,
             window: resolved_win,
+            image_info,
             screenshot_mime,
             screenshot_b64,
             a11y_tree_compact: raw.a11y_tree,
@@ -1051,8 +1182,11 @@ impl GuiEngine {
     /// compute visual diff ratio, and return a unified telemetry bundle.
     pub async fn act_and_observe(
         &self,
-        req: GuiActAndObserveRequest,
+        mut req: GuiActAndObserveRequest,
     ) -> Result<GuiActAndObserveResult> {
+        let queued = Instant::now();
+        let _lock = self.operation.lock().await;
+        phase("queue", queued);
         self.policy.ensure_active()?;
         let driver = self.current_driver();
         let target_window = self
@@ -1062,14 +1196,54 @@ impl GuiEngine {
         self.policy
             .validate_gui_window_scope(target_window.as_ref())?;
 
+        let plan = Plan::new(*self.performance.read(), req.image, None)?;
+
+        if req.frame_id.is_none()
+            && self
+                .frame
+                .read()
+                .as_ref()
+                .is_some_and(|f| f.requires_id && f.target == imaging::key(target_window.as_ref()))
+            && req.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    GuiAction::Click { .. }
+                        | GuiAction::Move { .. }
+                        | GuiAction::Drag { .. }
+                        | GuiAction::Scroll { .. }
+                )
+            })
+        {
+            anyhow::bail!("Use frame_id for coordinates from a cropped or rescaled screenshot");
+        }
+        if let Some(id) = &req.frame_id {
+            let frame = self.frame.read();
+            let frame = frame
+                .as_ref()
+                .filter(|f| {
+                    &f.info.frame_id == id && f.target == imaging::key(target_window.as_ref())
+                })
+                .ok_or_else(|| anyhow!("Stale screenshot. Observe again."))?;
+            frame.map(&mut req.actions)?;
+        }
+        *self.frame.write() = None;
         self.follow(target_window.as_ref(), None);
+        let start = Instant::now();
+        let probe = self.preview_driver.read().clone();
+        let edge = if req.include_screenshot {
+            plan.capture_edge()
+        } else {
+            640
+        };
         // 1. Capture pre-action baseline for visual diffing
-        let before_img = driver
-            .capture_rgba(target_window.as_ref(), 1280)
+        let before_img = probe
+            .capture_rgba(target_window.as_ref(), edge)
             .await
             .ok()
             .map(|(img, _)| img);
 
+        phase("baseline", start);
+        let start = Instant::now();
         // 2. Execute action batch through cua-driver (background delivery)
         let mut last_highlight: Option<(i32, i32)> = None;
         for action in &req.actions {
@@ -1096,17 +1270,30 @@ impl GuiEngine {
             last_highlight,
         );
 
+        phase("actions", start);
+        let start = Instant::now();
         // 3. Visual settling detection
         let settle_deadline =
             Instant::now() + Duration::from_millis(req.settle_timeout_ms.clamp(100, 5000));
-        let mut prev_img: Option<RgbaImage> = None;
         let mut final_img: Option<RgbaImage> = None;
         let mut final_win = target_window.clone();
 
         tokio::time::sleep(Duration::from_millis(120)).await;
-        while Instant::now() < settle_deadline {
-            if let Ok((img, win)) = driver.capture_rgba(target_window.as_ref(), 1280).await {
-                if let Some(prev) = &prev_img {
+        loop {
+            if Instant::now() >= settle_deadline && (final_img.is_some() || !req.include_screenshot)
+            {
+                break;
+            }
+            self.policy.ensure_active()?;
+            if let Ok((img, win)) = (if req.include_screenshot {
+                &driver
+            } else {
+                &probe
+            })
+            .capture_rgba(target_window.as_ref(), edge)
+            .await
+            {
+                if let Some(prev) = &final_img {
                     if compute_visual_diff_ratio(prev, &img) < 0.001 {
                         final_img = Some(img);
                         if win.is_some() {
@@ -1115,11 +1302,14 @@ impl GuiEngine {
                         break;
                     }
                 }
-                prev_img = Some(img.clone());
+
                 final_img = Some(img);
                 if win.is_some() {
                     final_win = win;
                 }
+            }
+            if Instant::now() >= settle_deadline {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(180)).await;
         }
@@ -1130,36 +1320,33 @@ impl GuiEngine {
         };
         let ui_changed = visual_diff_ratio > 0.002;
 
-        let (screenshot_mime, screenshot_b64) = if req.include_screenshot {
-            if let Some(mut img) = final_img {
-                self.record_flight_frame(&img);
-                if req.coordinate_grid {
-                    draw_coordinate_grid(
-                        &mut img,
-                        final_win
-                            .as_ref()
-                            .map(|w| w.bounds.scale_factor)
-                            .unwrap_or(1.0),
-                    );
-                }
-                let (mime, b64) = encode_compact_image(&img, 1280)?;
-                (Some(mime), Some(b64))
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
-
+        phase("settle", start);
+        let (screenshot_mime, screenshot_b64, image_info) = self
+            .output(
+                final_img.filter(|_| req.include_screenshot),
+                final_win.as_ref(),
+                plan,
+                req.coordinate_grid,
+            )
+            .await?;
+        let start = Instant::now();
         let a11y_tree_compact = if req.include_a11y {
-            driver
-                .accessibility_tree(final_win.as_ref())
-                .await
-                .unwrap_or(None)
+            if final_win.is_some() {
+                driver
+                    .observe_raw(final_win.as_ref(), false, true, edge)
+                    .await
+                    .ok()
+                    .and_then(|obs| obs.a11y_tree)
+            } else {
+                None
+            }
         } else {
             None
         };
 
+        if req.include_a11y {
+            phase("a11y", start);
+        }
         let (app_alive, logs_delta, panic_summary) = match req.app_id.as_deref() {
             Some(id) => self.processes.take_observe_logs_delta(id),
             None => (None, Vec::new(), None),
@@ -1172,6 +1359,7 @@ impl GuiEngine {
             ui_changed,
             visual_diff_ratio,
             window: final_win,
+            image_info,
             screenshot_mime,
             screenshot_b64,
             a11y_tree_compact,
@@ -1188,6 +1376,7 @@ impl GuiEngine {
         });
     }
     pub fn clear_preview(&self) {
+        *self.cached_preview.write() = None;
         self.follow(None, None)
     }
     pub async fn preview(
@@ -1198,7 +1387,10 @@ impl GuiEngine {
         size: u32,
     ) -> std::result::Result<rcua_protocol::MonitorWsMessage, &'static str> {
         use rcua_protocol::MonitorWsMessage;
-        let _guard = self.preview_lock.try_lock().map_err(|_| "busy")?;
+        let _guard = self.preview_lock.lock().await;
+        if self.operation.try_lock().is_err() {
+            return Err("busy");
+        }
         self.policy.ensure_active().map_err(|_| "paused")?;
         let driver = self.preview_driver.read().clone();
         let mut point = None;
@@ -1244,12 +1436,30 @@ impl GuiEngine {
         if !allowed() {
             return Err("restricted");
         }
-        let (img, _) = driver
-            .capture_rgba(window.as_ref(), size)
-            .await
-            .map_err(|_| "unavailable")?;
-        let (mime, data_b64, width, height) =
-            encode_jpeg_preview(&img, size).map_err(|_| "unavailable")?;
+        let quality = self.performance.read().preview_quality;
+        let key = (imaging::key(window.as_ref()), size, quality);
+        let cached = self
+            .cached_preview
+            .read()
+            .as_ref()
+            .filter(|c| c.key == key && c.at.elapsed() < Duration::from_millis(450))
+            .map(|c| c.encoded.clone());
+        let (mime, data_b64, width, height) = if let Some(frame) = cached {
+            frame
+        } else {
+            let frame = driver
+                .preview_image(window.as_ref(), size, quality)
+                .await
+                .map_err(|_| "unavailable")?;
+            if allowed() && Arc::ptr_eq(&driver, &self.preview_driver.read()) {
+                *self.cached_preview.write() = Some(PreviewCache {
+                    key,
+                    at: Instant::now(),
+                    encoded: frame.clone(),
+                });
+            }
+            frame
+        };
         if !allowed() || !Arc::ptr_eq(&driver, &self.preview_driver.read()) {
             return Err("restricted");
         }
@@ -1310,10 +1520,15 @@ impl GuiEngine {
 fn build_cua_driver(
     policy: Arc<PolicyEngine>,
     configured_cua_path: Option<&str>,
+    preview: bool,
 ) -> Arc<dyn GuiDriver> {
     if let Some(bin) = resolve_cua_driver_binary(configured_cua_path) {
         tracing::info!("Using cua-driver binary: {}", bin.display());
-        Arc::new(CuaDriverAdapter::new(bin, policy))
+        {
+            let mut adapter = CuaDriverAdapter::new(bin, policy);
+            adapter.client.preview = preview;
+            Arc::new(adapter)
+        }
     } else {
         tracing::warn!(
             "cua-driver binary not found (configured={:?}); GUI control is disabled until cua-driver is available",
@@ -1481,21 +1696,20 @@ fn encode_compact_image(img: &RgbaImage, max_width: u32) -> Result<(String, Stri
     Ok(("image/jpeg".to_string(), b64))
 }
 
-fn encode_jpeg_preview(img: &RgbaImage, max_width: u32) -> Result<(String, String, u32, u32)> {
-    let dyn_img = DynamicImage::ImageRgba8(img.clone());
-    let resized = if img.width() > max_width && max_width > 0 {
-        dyn_img.resize(max_width, u32::MAX, FilterType::Triangle)
-    } else {
-        dyn_img
-    };
-    let w = resized.width();
-    let h = resized.height();
-    let mut buf = Cursor::new(Vec::new());
-    resized
-        .to_rgb8()
-        .write_to(&mut buf, ImageFormat::Jpeg)
-        .map_err(|e| anyhow!("jpeg preview encode failed: {e}"))?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(buf.into_inner());
+fn encode_jpeg_preview(
+    img: RgbaImage,
+    max_width: u32,
+    quality: u8,
+) -> Result<(String, String, u32, u32)> {
+    let mut out = DynamicImage::ImageRgba8(img);
+    if out.width().max(out.height()) > max_width {
+        out = out.resize(max_width, max_width, FilterType::Triangle);
+    }
+    let (w, h) = (out.width(), out.height());
+    let mut buf = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality)
+        .encode_image(&out.to_rgb8())?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(buf);
     Ok(("image/jpeg".to_string(), b64, w, h))
 }
 

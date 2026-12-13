@@ -22,10 +22,14 @@ class RcuaClient:
         url: Optional[str] = None,
         token: Optional[str] = None,
         timeout: float = 120.0,
+        client_name: str = "",
+        client_version: str = "",
     ) -> None:
         self.base_url = (url or os.environ.get("RCUA_LOCAL_API") or "http://127.0.0.1:9527").rstrip("/")
         self.token = token or os.environ.get("RCUA_SCRIPT_TOKEN") or os.environ.get("RCUA_TOKEN") or ""
         self.timeout = timeout
+        self.client_name = client_name
+        self.client_version = client_version
 
     def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Any:
         data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -35,6 +39,9 @@ class RcuaClient:
             method=method,
             headers={
                 "Content-Type": "application/json",
+                "X-RCUA-Client": "Python SDK",
+                "X-RCUA-Client-Name": self.client_name,
+                "X-RCUA-Client-Version": self.client_version,
                 "Authorization": f"Bearer {self.token}",
             },
         )
@@ -82,11 +89,13 @@ class RcuaClient:
         enable_cdp: bool = False,
         cdp_port: int = 9222,
         wait_for_window_ms: int = 2500,
+        image: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         return self._request(
             "POST",
             "/api/apps/launch",
             {
+                "image": image or {},
                 "program": program,
                 "args": args or [],
                 "cwd": cwd,
@@ -115,11 +124,15 @@ class RcuaClient:
         include_screenshot: bool = True,
         include_a11y: bool = True,
         coordinate_grid: bool = False,
+        image: Optional[Dict[str, Any]] = None,
+        since: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._request(
             "POST",
             "/api/gui/observe",
             {
+                "image": image or {},
+                "since": since,
                 "app_id": app_id,
                 "window_id": window_id,
                 "include_screenshot": include_screenshot,
@@ -135,11 +148,15 @@ class RcuaClient:
         window_id: Optional[str] = None,
         include_screenshot: bool = True,
         include_a11y: bool = True,
+        image: Optional[Dict[str, Any]] = None,
+        frame_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._request(
             "POST",
             "/api/gui/act",
             {
+                "image": image or {},
+                "frame_id": frame_id,
                 "app_id": app_id,
                 "window_id": window_id,
                 "actions": actions,

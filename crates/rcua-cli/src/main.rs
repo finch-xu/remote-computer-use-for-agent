@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Parser)]
-#[command(name = "rcua", about = "Remote Computer Use for Agent — Node Daemon & MCP Proxy")]
+#[command(
+    name = "rcua",
+    about = "Remote Computer Use for Agent — Node Daemon & MCP Proxy"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -105,6 +108,7 @@ async fn run_mcp_proxy(base_url: &str, token: &str) -> Result<()> {
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
 
+    let mut session = None;
     while let Some(line) = lines.next_line().await? {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -123,10 +127,7 @@ async fn run_mcp_proxy(base_url: &str, token: &str) -> Result<()> {
 
         // Intercept local `workspace_sync` tool call so the local proxy can hash & push files.
         if method == "tools/call"
-            && req
-                .pointer("/params/name")
-                .and_then(|v| v.as_str())
-                == Some("workspace_sync")
+            && req.pointer("/params/name").and_then(|v| v.as_str()) == Some("workspace_sync")
         {
             if let Some(req_id) = id {
                 let args = req
@@ -156,18 +157,26 @@ async fn run_mcp_proxy(base_url: &str, token: &str) -> Result<()> {
         }
 
         // Forward to remote MCP Streamable HTTP endpoint
-        let http_resp = client
+        let mut request = client
             .post(&mcp_url)
             .bearer_auth(token)
-            .json(&req)
-            .send()
-            .await;
+            .header("x-rcua-client", "rcua proxy");
+        if method == "initialize" {
+            session = None;
+        }
+        if let Some(key) = &session {
+            request = request.header("mcp-session-id", key);
+        }
+        let http_resp = request.json(&req).send().await;
 
         match http_resp {
             Ok(r) if r.status().as_u16() == 202 => {
                 // Notification accepted, no stdio response required
             }
             Ok(r) if r.status().is_success() => {
+                if method == "initialize" {
+                    session = r.headers().get("mcp-session-id").cloned();
+                }
                 let mut body: Value = r.json().await?;
                 if method == "tools/list" {
                     inject_workspace_sync_tool(&mut body);
@@ -209,7 +218,10 @@ async fn run_mcp_proxy(base_url: &str, token: &str) -> Result<()> {
 }
 
 fn inject_workspace_sync_tool(resp: &mut Value) {
-    if let Some(tools) = resp.pointer_mut("/result/tools").and_then(|v| v.as_array_mut()) {
+    if let Some(tools) = resp
+        .pointer_mut("/result/tools")
+        .and_then(|v| v.as_array_mut())
+    {
         tools.insert(
             1,
             json!({
@@ -273,6 +285,7 @@ async fn perform_remote_sync(
 
     let plan_resp = client
         .post(format!("{base}/api/sync/plan"))
+        .header("x-rcua-client", "rcua sync")
         .bearer_auth(token)
         .json(&SyncPlanRequest {
             target_dir: remote_dir.to_string(),
@@ -304,6 +317,7 @@ async fn perform_remote_sync(
     let packed = rcua_sync::pack_files_for_upload(local_dir, &plan.needed_paths)?;
     let apply_resp = client
         .post(format!("{base}/api/sync/apply"))
+        .header("x-rcua-client", "rcua sync")
         .bearer_auth(token)
         .json(&SyncApplyRequest {
             target_dir: plan.target_dir.clone(),

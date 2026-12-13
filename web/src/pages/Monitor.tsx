@@ -31,6 +31,13 @@ function Preview({ api }: { api: RcuaApi }) {
   const [mode, setMode] = useState('follow');
   const [fixed, setFixed] = useState('');
   const [paused, pause] = useState(false);
+  const [hidden, setHidden] = useState(document.hidden);
+  const [rate, setRate] = useState({ fps: 0, kib: 0 });
+  useEffect(() => {
+    const update = () => setHidden(document.hidden);
+    document.addEventListener('visibilitychange', update);
+    return () => document.removeEventListener('visibilitychange', update);
+  }, []);
   const [frame, setFrame] = useState<MonitorFrame>();
   const [status, setStatus] = useState('waiting');
   const [large, expand] = useState(false);
@@ -41,6 +48,16 @@ function Preview({ api }: { api: RcuaApi }) {
     enabled: mode === 'fixed',
   });
   useEffect(() => {
+    if (hidden) {
+      setFrame(undefined);
+      return;
+    }
+    let frames = 0,
+      size = 0;
+    const meter = window.setInterval(() => {
+      setRate({ fps: frames / 5, kib: size / 5120 });
+      frames = size = 0;
+    }, 5000);
     let socket: WebSocket;
     let retry: number;
     let stopped = false;
@@ -68,7 +85,11 @@ function Preview({ api }: { api: RcuaApi }) {
         if (stopped) return;
         try {
           const msg = JSON.parse(event.data);
-          if (msg.event === 'frame') setFrame(msg);
+          if (msg.event === 'frame') {
+            frames++;
+            size += new TextEncoder().encode(event.data).length;
+            setFrame(msg);
+          }
           if (msg.event === 'preview_status') {
             setFrame(undefined);
             setStatus(msg.status);
@@ -96,10 +117,11 @@ function Preview({ api }: { api: RcuaApi }) {
     connect();
     return () => {
       stopped = true;
+      clearInterval(meter);
       clearTimeout(retry);
       socket.close();
     };
-  }, [api, client, mode, paused, pid, windowId, prefs.interval, prefs.size]);
+  }, [api, client, hidden, mode, paused, pid, windowId, prefs.interval, prefs.size]);
   useEffect(() => {
     if (!large) return;
     const escape = (e: KeyboardEvent) => {
@@ -201,7 +223,8 @@ function Preview({ api }: { api: RcuaApi }) {
         </span>
         {frame && (
           <span className="shrink-0">
-            {frame.width}×{frame.height} · {new Date(frame.timestamp).toLocaleTimeString()}
+            {frame.width}×{frame.height} · JPEG {((frame.data_b64.length * 0.75) / 1024).toFixed(1)} KiB ·{' '}
+            {rate.fps.toFixed(1)} FPS · {rate.kib.toFixed(1)} KiB/s
           </span>
         )}
       </footer>
@@ -422,7 +445,8 @@ function Timeline({ api, openLogs }: { api: RcuaApi; openLogs: () => void }) {
                   <time>{new Date(r.timestamp).toLocaleTimeString()}</time>
                 </div>
                 <small>
-                  {t('logs.' + r.status)} · {r.duration} ms · {r.target || r.source}
+                  {t('logs.' + r.status)} · {r.duration} ms · {r.client_name || r.origin || r.source} ·{' '}
+                  {r.target || r.source}
                 </small>
               </button>
             </article>

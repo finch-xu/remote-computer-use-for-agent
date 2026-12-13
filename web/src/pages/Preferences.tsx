@@ -5,7 +5,7 @@ import { useState } from 'react';
 import { ErrorText, Switch } from '../components/ui';
 import type { useAppUpdate } from '../hooks/useAppUpdate';
 import type { RcuaApi } from '../api';
-import type { RequestPage } from '../types';
+import type { PerformanceSettings, RequestPage } from '../types';
 import { ClearLogs } from './Requests';
 
 interface Desktop {
@@ -23,7 +23,15 @@ export function previewPrefs() {
   };
 }
 
-export default function Preferences({ api, refresh, updates }: { api: RcuaApi; refresh: () => void; updates: ReturnType<typeof useAppUpdate> }) {
+export default function Preferences({
+  api,
+  refresh,
+  updates,
+}: {
+  api: RcuaApi;
+  refresh: () => void;
+  updates: ReturnType<typeof useAppUpdate>;
+}) {
   const { t } = useTranslation();
   const client = useQueryClient();
   const { check, install, releases } = updates;
@@ -76,21 +84,37 @@ export default function Preferences({ api, refresh, updates }: { api: RcuaApi; r
           <h2 className="panel-head">{t('updates.title')}</h2>
           <div className="line row">
             <span role="status">
-              {install.isPending ? t('updates.installing')
-                : check.isFetching ? t('updates.checking')
-                : check.isError ? t('updates.failed')
-                : available ? t('updates.available', { version: available.version })
+              {install.isPending
+                ? t('updates.installing')
+                : check.isFetching
+                ? t('updates.checking')
+                : check.isError
+                ? t('updates.failed')
+                : available
+                ? t('updates.available', { version: available.version })
                 : t('updates.current')}
             </span>
             <div className="actions">
-              <button className="btn ghost" onClick={() => releases.mutate()}>GitHub Releases ↗</button>
-              <button className="btn" disabled={check.isFetching || install.isPending}
-                onClick={() => { install.reset(); releases.reset(); void check.refetch(); }}>
+              <button className="btn ghost" onClick={() => releases.mutate()}>
+                GitHub Releases ↗
+              </button>
+              <button
+                className="btn"
+                disabled={check.isFetching || install.isPending}
+                onClick={() => {
+                  install.reset();
+                  releases.reset();
+                  void check.refetch();
+                }}
+              >
                 {t('updates.check')}
               </button>
               {available?.installable && !check.isError && (
-                <button className="btn primary" disabled={check.isFetching || install.isPending}
-                  onClick={() => install.mutate(available.version)}>
+                <button
+                  className="btn primary"
+                  disabled={check.isFetching || install.isPending}
+                  onClick={() => install.mutate(available.version)}
+                >
                   {t('updates.install')}
                 </button>
               )}
@@ -99,6 +123,8 @@ export default function Preferences({ api, refresh, updates }: { api: RcuaApi; r
           <ErrorText error={install.error || releases.error || check.error} />
         </section>
       )}
+      <PerformancePanel api={api} />
+      <ClientKeys api={api} />
       <section className="panel">
         <h2 className="panel-head">{t('nav.monitor')}</h2>
         {Object.entries({
@@ -169,5 +195,173 @@ export default function Preferences({ api, refresh, updates }: { api: RcuaApi; r
         )}
       </section>
     </div>
+  );
+}
+
+function PerformancePanel({ api }: { api: RcuaApi }) {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const config = useQuery({ queryKey: ['config', api.token], queryFn: () => api.getConfig() });
+  const [draft, edit] = useState<PerformanceSettings>();
+  const cfg = draft || config.data?.performance;
+  const save = useMutation({
+    mutationFn: async (performance: PerformanceSettings) =>
+      api.saveConfig({ ...(await api.getConfig()), performance }),
+    onSuccess: (data) => {
+      client.setQueryData(['config', api.token], data);
+      client.invalidateQueries({ queryKey: ['requests'] });
+      edit(undefined);
+    },
+  });
+  if (!cfg) return <ErrorText error={config.error} />;
+  const fields = {
+    max_dimension: [320, 4096],
+    target_kib: [16, 8192],
+    quality: [40, 95],
+    min_quality: [40, cfg.quality],
+    preview_quality: [40, 95],
+    slow_ms: [1, 600000],
+    large_kib: [1, 1048576],
+  } as const;
+  return (
+    <form
+      className="panel"
+      onSubmit={(e) => {
+        e.preventDefault();
+        save.mutate(cfg);
+      }}
+    >
+      <h2 className="panel-head">
+        {t('perf.title')}
+        <button className="btn primary" disabled={!draft || save.isPending}>
+          {t('perf.save')}
+        </button>
+      </h2>
+      <ErrorText error={save.error} />
+      <fieldset disabled={save.isPending}>
+        <label className="line row">
+          {t('perf.profile')}
+          <select
+            value={cfg.profile}
+            onChange={(e) => edit({ ...cfg, profile: e.target.value as PerformanceSettings['profile'] })}
+          >
+            {['auto', 'economy', 'hd', 'original'].map((k) => (
+              <option key={k} value={k} disabled={!cfg.allow_hd && ['hd', 'original'].includes(k)}>
+                {t('perf.' + k)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <p className="line muted">{t('perf.hint')}</p>
+        {(Object.keys(fields) as (keyof typeof fields)[]).map((k) => (
+          <label className="line row" key={k}>
+            {t('perf.' + k)}
+            <input
+              className="w-28"
+              type="number"
+              required
+              min={fields[k][0]}
+              max={fields[k][1]}
+              value={cfg[k] || ''}
+              onChange={(e) => edit({ ...cfg, [k]: Number(e.target.value) })}
+            />
+          </label>
+        ))}
+        {(
+          [
+            'allow_hd',
+            'adaptive_preview',
+            'skip_duplicates',
+            'log_client',
+            'log_bytes',
+            'log_timings',
+          ] as const
+        ).map((k) => (
+          <Switch
+            key={k}
+            label={t('perf.' + k)}
+            checked={cfg[k]}
+            change={(value) =>
+              edit({
+                ...cfg,
+                [k]: value,
+                profile:
+                  k === 'allow_hd' && !value && ['hd', 'original'].includes(cfg.profile)
+                    ? 'auto'
+                    : cfg.profile,
+              })
+            }
+          />
+        ))}
+      </fieldset>
+    </form>
+  );
+}
+
+function ClientKeys({ api }: { api: RcuaApi }) {
+  const { t } = useTranslation();
+  const cache = useQueryClient();
+  const [name, setName] = useState('');
+  const [token, setToken] = useState('');
+  const config = useQuery({ queryKey: ['config', api.token], queryFn: () => api.getConfig() });
+  const change = useMutation({
+    mutationFn: async (remove?: string) => {
+      if (remove) {
+        await api.revokeKey(remove);
+        return '';
+      }
+      return (await api.issueKey(name.trim())).token;
+    },
+    onSuccess: (secret) => {
+      setToken(secret);
+      setName('');
+      cache.invalidateQueries({ queryKey: ['config'] });
+    },
+  });
+  return (
+    <section className="panel">
+      <h2 className="panel-head">{t('perf.keys')}</h2>
+      <p className="line muted">{t('perf.access')}</p>
+      {Object.keys(config.data?.client_keys || {}).map((k) => (
+        <div className="line row" key={k}>
+          {k}
+          <button
+            className="btn"
+            disabled={change.isPending}
+            onClick={() => {
+              if (confirm(t('perf.confirm') + ' ' + k)) change.mutate(k);
+            }}
+          >
+            {t('perf.revoke')}
+          </button>
+        </div>
+      ))}
+      {token ? (
+        <div className="line">
+          <p>{t('perf.once')}</p>
+          <code className="break-all select-all">{token}</code>
+          <button className="btn" onClick={() => setToken('')}>
+            {t('perf.hide')}
+          </button>
+        </div>
+      ) : (
+        <div className="line actions">
+          <input
+            maxLength={64}
+            placeholder={t('perf.key')}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+          />
+          <button
+            className="btn"
+            disabled={!name.trim() || change.isPending}
+            onClick={() => change.mutate(undefined)}
+          >
+            {t('perf.issue')}
+          </button>
+        </div>
+      )}
+      <ErrorText error={change.error} />
+    </section>
   );
 }

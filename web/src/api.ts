@@ -100,6 +100,7 @@ export class RcuaApi {
       method,
       headers: {
         "Content-Type": "application/json",
+        "X-RCUA-Client": path === "/api/scripts/run" || path === "/api/gui/observe" ? "Quick Test" : "Web UI",
         Authorization: `Bearer ${this.ctx.token}`,
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -124,6 +125,14 @@ export class RcuaApi {
 
   saveConfig(cfg: NodeConfig) {
     return this.request<NodeConfig>("PUT", "/api/config", cfg);
+  }
+
+  issueKey(name:string) {
+    return this.request<{token:string}>("POST","/api/config/client-keys",{name});
+  }
+
+  revokeKey(name:string) {
+    return this.request("DELETE","/api/config/client-keys",{name});
   }
 
   rotateToken() {
@@ -230,7 +239,7 @@ export class RcuaApi {
       include_screenshot: true,
       include_a11y: true,
       coordinate_grid: coordinateGrid,
-      max_width: 1280,
+
     });
   }
 

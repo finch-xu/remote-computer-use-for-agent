@@ -7,6 +7,23 @@ use rcua_protocol::RequestEntry as Entry;
 #[derive(Default, Deserialize)]
 pub struct Filter {
     #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    sort: String,
+    #[serde(default)]
+    client: String,
+    #[serde(default)]
+    origin: String,
+    #[serde(default)]
+    node: String,
+    #[serde(default)]
+    tool: String,
+    #[serde(skip)]
+    slow: i64,
+    #[serde(skip)]
+    large: i64,
+
+    #[serde(default)]
     since: i64,
     #[serde(default)]
     until: Option<i64>,
@@ -35,13 +52,8 @@ struct Database {
 #[derive(Clone)]
 pub struct Logs {
     database: Arc<Mutex<Option<Database>>>,
-    writer: std::sync::mpsc::SyncSender<Pending>,
+    writer: std::sync::mpsc::SyncSender<Entry>,
 }
-struct Pending {
-    entry: Entry,
-    done: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
 impl Database {
     fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
@@ -52,6 +64,21 @@ impl Database {
  CREATE INDEX IF NOT EXISTS recent ON requests(ts DESC);
  CREATE INDEX IF NOT EXISTS by_status ON requests(status,ts DESC);
  CREATE INDEX IF NOT EXISTS by_source ON requests(source,ts DESC);")?;
+        // Older databases keep their original JSON and NULL measurements.
+        if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 {
+            conn.execute_batch(
+                "BEGIN;
+            ALTER TABLE requests ADD COLUMN received INTEGER;
+            ALTER TABLE requests ADD COLUMN sent INTEGER;
+            ALTER TABLE requests ADD COLUMN image INTEGER;
+            ALTER TABLE requests ADD COLUMN client TEXT;
+            ALTER TABLE requests ADD COLUMN origin TEXT;
+            ALTER TABLE requests ADD COLUMN node TEXT;
+            ALTER TABLE requests ADD COLUMN trace TEXT;
+            UPDATE requests SET origin=json_extract(entry,'$.origin');
+            PRAGMA user_version=1; COMMIT;",
+            )?;
+        }
         let limits = conn.query_row("SELECT days,mb FROM limits", [], |r| {
             Ok(Limits {
                 days: r.get(0)?,
@@ -88,11 +115,11 @@ impl Database {
         }
         Ok(())
     }
-    fn insert(&mut self, batch: &[Pending]) -> Result<()> {
+    fn insert(&mut self, batch: &[Entry]) -> Result<()> {
         let tx = self.conn.transaction()?;
-        for Pending { entry: e, .. } in batch {
+        for e in batch {
             tx.execute(
-                "INSERT INTO requests VALUES(?,?,?,?,?,?,?,?)",
+                "INSERT INTO requests VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 params![
                     e.id,
                     e.timestamp,
@@ -101,7 +128,22 @@ impl Database {
                     e.operation,
                     e.target,
                     e.duration,
-                    serde_json::to_string(e)?
+                    serde_json::to_string(e)?,
+                    e.request_bytes,
+                    e.response_bytes,
+                    e.image_bytes,
+                    [
+                        e.credential.as_deref(),
+                        e.client_name.as_deref(),
+                        e.client_id.as_deref()
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                    e.origin,
+                    e.peer.as_ref().or(e.node.as_ref()),
+                    e.trace_id
                 ],
             )?;
         }
@@ -111,17 +153,53 @@ impl Database {
     fn list(&mut self, f: Filter) -> Result<Value> {
         self.clean(false)?;
         let limit = f.limit.unwrap_or(50).clamp(1, 500);
-        let cond=" FROM requests WHERE ts>=?1 AND ts<=?2 AND (?3='' OR status=?3) AND (?4='' OR source=?4) AND (?5='' OR instr(lower(op||' '||target||' '||id),lower(?5))>0)";
+        let cond=" FROM requests WHERE ts>=?1 AND ts<=?2 AND (?3='' OR status=?3) AND (?4='' OR source=?4)
+ AND (?5='' OR instr(lower(op||' '||target||' '||id||' '||coalesce(trace,'')||' '||coalesce(client,'')||' '||coalesce(origin,'')||' '||coalesce(node,'')),lower(?5))>0)
+ AND (?6='' OR (?6='slow' AND duration>=?7) OR (?6='large' AND sent>=?8) OR (?6='images' AND image IS NOT NULL) OR (?6='noImages' AND image IS NULL))
+ AND (?9='' OR instr(lower(client),lower(?9))>0) AND (?10='' OR origin=?10)
+ AND (?11='' OR node=?11) AND (?12='' OR op=?12)";
         let args = params![
             f.since,
             f.until.unwrap_or(i64::MAX),
             f.status,
             f.source,
-            f.q
+            f.q,
+            f.kind,
+            f.slow,
+            f.large,
+            f.client,
+            f.origin,
+            f.node,
+            f.tool
         ];
-        let stats=self.conn.query_row(&format!("SELECT count(*),count(case when status='ok' then 1 end),count(case when status='blocked' then 1 end),avg(duration){cond}"),args,|r| Ok(json!({"total":r.get::<_,i64>(0)?,"success":r.get::<_,i64>(1)?,"blocked":r.get::<_,i64>(2)?,"avg":r.get::<_,Option<f64>>(3)?})))?;
+        // Nearest-rank P95 over the complete filtered set, independent of pagination.
+        let sql = format!(
+            "SELECT count(*), count(*) FILTER (WHERE status='ok'),
+            count(*) FILTER (WHERE status='blocked'), avg(duration), sum(received),
+            sum(sent), sum(image), max(duration) FILTER (WHERE (pos-1)*100 < 95*n)
+            FROM (SELECT status,duration,received,sent,image,
+            row_number() OVER (ORDER BY duration) AS pos, count(*) OVER () AS n {cond})"
+        );
+        let stats = self.conn.query_row(&sql, args, |r| {
+            Ok(json!({
+                "total":r.get::<_,i64>(0)?,
+                "success":r.get::<_,i64>(1)?,
+                "blocked":r.get::<_,i64>(2)?,
+                "avg":r.get::<_,Option<f64>>(3)?,
+                "received":r.get::<_,Option<i64>>(4)?,
+                "sent":r.get::<_,Option<i64>>(5)?,
+                "image":r.get::<_,Option<i64>>(6)?,
+                "p95":r.get::<_,Option<i64>>(7)?
+            }))
+        })?;
+        let order = match f.sort.as_str() {
+            "duration" => "duration DESC,",
+            "received" => "received DESC,",
+            "sent" => "sent DESC,",
+            _ => "",
+        };
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT entry{cond} ORDER BY ts DESC,rowid DESC LIMIT {limit} OFFSET {}",
+            "SELECT entry{cond} ORDER BY {order}ts DESC,rowid DESC LIMIT {limit} OFFSET {}",
             u64::from(f.page) * u64::from(limit)
         ))?;
         let mut items = vec![];
@@ -137,7 +215,7 @@ impl Logs {
             .map_err(|e| tracing::error!("Request history unavailable: {e}"))
             .ok();
         let database = Arc::new(Mutex::new(db));
-        let (writer, rx) = std::sync::mpsc::sync_channel::<Pending>(1024);
+        let (writer, rx) = std::sync::mpsc::sync_channel::<Entry>(1024);
         let shared = database.clone();
         // Drain concurrent calls in a single transaction. Publish only after commit so
         // opening a detail or refreshing the activity view sees the same data.
@@ -163,17 +241,16 @@ impl Logs {
             }
             if result.is_some() {
                 for item in batch {
-                    let _ = events.send(MonitorWsMessage::Request { item: item.entry });
-                    if let Some(done) = item.done {
-                        let _ = done.send(());
-                    }
+                    let _ = events.send(MonitorWsMessage::Request {
+                        item: Box::new(item),
+                    });
                 }
             }
         });
         Self { database, writer }
     }
-    fn enqueue(&self, entry: Entry, done: Option<tokio::sync::oneshot::Sender<()>>) {
-        if self.writer.try_send(Pending { entry, done }).is_err() {
+    fn enqueue(&self, entry: Entry) {
+        if self.writer.try_send(entry).is_err() {
             tracing::error!("Request history writer unavailable or full")
         }
     }
@@ -187,7 +264,7 @@ impl Logs {
             RuntimeControlState::Killed => "control_kill",
         }
         .into();
-        self.enqueue(new_entry("Desktop", String::new(), operation), None)
+        self.enqueue(new_entry("Desktop", String::new(), operation))
     }
     async fn run<F: FnOnce(&mut Database) -> Result<Value> + Send + 'static>(
         &self,
@@ -213,7 +290,10 @@ impl Logs {
         })
     }
 }
-pub async fn list(State(s): State<AppState>, Query(f): Query<Filter>) -> impl IntoResponse {
+pub async fn list(State(s): State<AppState>, Query(mut f): Query<Filter>) -> impl IntoResponse {
+    let cfg = s.config.read().performance;
+    f.slow = cfg.slow_ms as i64;
+    f.large = (cfg.large_kib * 1024) as i64;
     s.logs.run(move |db| db.list(f)).await
 }
 pub async fn clear(State(s): State<AppState>) -> impl IntoResponse {
@@ -273,6 +353,58 @@ pub fn actions(req: &GuiActAndObserveRequest) {
             .collect()
     })
 }
+use axum::body::{Body, Bytes};
+use http_body::Body as HttpBody;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Meter {
+    body: Body,
+    bytes: Arc<AtomicU64>,
+    pending: Option<(Logs, Entry)>,
+}
+impl HttpBody for Meter {
+    type Data = Bytes;
+    type Error = axum::Error;
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Bytes>, axum::Error>>> {
+        let frame = std::pin::Pin::new(&mut self.body).poll_frame(cx);
+        if let std::task::Poll::Ready(Some(Ok(f))) = &frame {
+            if let Some(data) = f.data_ref() {
+                self.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
+        }
+        frame
+    }
+}
+impl Drop for Meter {
+    fn drop(&mut self) {
+        if let Some((logs, mut entry)) = self.pending.take() {
+            entry.response_bytes = Some(self.bytes.load(Ordering::Relaxed));
+            if !self.body.is_end_stream() {
+                entry.status = "failed".into();
+                entry.reason = "response_interrupted".into();
+            }
+            logs.enqueue(entry);
+        }
+    }
+}
+pub fn image(data: &str) {
+    update(|e| {
+        e.image_base64_bytes = Some(data.len() as u64);
+        e.image_bytes = Some(
+            (data.len() / 4 * 3).saturating_sub(data.len() - data.trim_end_matches('=').len())
+                as u64,
+        );
+    })
+}
 pub async fn track(req: Request, next: Next, state: &AppState) -> Response {
     let path = req
         .extensions()
@@ -299,7 +431,7 @@ pub async fn track(req: Request, next: Next, state: &AppState) -> Response {
         .map(|x| x.0.ip().to_string())
         .unwrap_or_default();
     let start = Instant::now();
-    let entry = new_entry(
+    let mut entry = new_entry(
         if mcp { "MCP" } else { "REST" },
         origin,
         if mcp {
@@ -308,14 +440,67 @@ pub async fn track(req: Request, next: Next, state: &AppState) -> Response {
             path.trim_start_matches("/api/").replace('/', "_")
         },
     );
-    let ((response, mut entry), denied) =
+    let cfg = state.config.read().performance;
+    entry.node = Some(state.config.read().node_name.clone());
+    let h = req.headers();
+    if cfg.log_client {
+        entry.credential = identity::ACCESS.try_with(|(name, _)| name.clone()).ok();
+        state.clients.identify(h, &mut entry);
+        entry.via = h
+            .get("x-rcua-via")
+            .and_then(|v| v.to_str().ok())
+            .and_then(identity::label);
+    }
+    entry.trace_id = Some(
+        h.get("x-rcua-trace")
+            .and_then(|v| v.to_str().ok()?.parse::<uuid::Uuid>().ok())
+            .unwrap_or_else(uuid::Uuid::new_v4)
+            .to_string(),
+    );
+    let read = Arc::new(AtomicU64::new(0));
+    let req = if cfg.log_bytes {
+        req.map(|body| {
+            Body::new(Meter {
+                body,
+                bytes: read.clone(),
+                pending: None,
+            })
+        })
+    } else {
+        req
+    };
+    let (((mut response, mut entry), denied), mut metrics) = rcua_gui::measure(
         rcua_policy::with_denial(REQUEST.scope(std::cell::RefCell::new(entry), async {
             let res = next.run(req).await;
             (res, REQUEST.with(|e| e.borrow().clone()))
-        }))
-        .await;
+        })),
+    )
+    .await;
     if entry.operation.is_empty() {
         return response;
+    }
+    if let Some(trace) = &entry.trace_id {
+        response
+            .headers_mut()
+            .insert("x-rcua-trace", trace.parse().unwrap());
+    }
+    entry.http_status = Some(response.status().as_u16());
+    if !cfg.log_timings {
+        metrics.timings.clear();
+    }
+    if cfg.log_bytes {
+        entry.request_bytes = Some(read.load(Ordering::Relaxed));
+        if let Some(info) = &metrics.image_info {
+            entry.image_bytes = Some(info.bytes as u64);
+            entry.image_base64_bytes = Some(info.bytes.div_ceil(3) as u64 * 4);
+        }
+    } else {
+        entry.image_bytes = None;
+        entry.image_base64_bytes = None;
+        metrics.image_info = None;
+    }
+    if metrics.capture_count > 0 || metrics.image_info.is_some() || !metrics.timings.is_empty() {
+        entry.gui = Some(metrics);
     }
     entry.duration = start.elapsed().as_millis() as u64;
     if let Some(kind) = denied {
@@ -325,9 +510,19 @@ pub async fn track(req: Request, next: Next, state: &AppState) -> Response {
         entry.status = "failed".into();
         entry.reason = response.status().to_string()
     }
-    let (done, ready) = tokio::sync::oneshot::channel();
-    state.logs.enqueue(entry, Some(done));
-    let _ = ready.await;
+    if cfg.log_bytes {
+        entry.response_bytes = response.body().size_hint().exact();
+        if entry.response_bytes.is_none() {
+            return response.map(|body| {
+                Body::new(Meter {
+                    body,
+                    bytes: Default::default(),
+                    pending: Some((state.logs.clone(), entry)),
+                })
+            });
+        }
+    }
+    state.logs.enqueue(entry);
     response
 }
 pub fn exit(code: i32, timeout: bool) {
@@ -355,12 +550,71 @@ fn new_entry(source: &str, origin: String, operation: String) -> Entry {
         target: String::new(),
         actions: vec![],
         reason: String::new(),
+        ..Default::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migrate_original_schema_twice() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("old.db");
+        let conn = Connection::open(&path)?;
+        conn.execute_batch("CREATE TABLE requests(id TEXT PRIMARY KEY,ts INTEGER,source TEXT,status TEXT,op TEXT,target TEXT,duration INTEGER,entry TEXT);")?;
+        conn.execute(
+            "INSERT INTO requests VALUES('old',?1,'REST','ok','app_windows','',2,?2)",
+            params![
+                Utc::now().timestamp_millis(),
+                r#"{"origin":"::1","id":"old","duration":2}"#
+            ],
+        )?;
+        drop(conn);
+        for _ in 0..2 {
+            let mut db = Database::open(&path)?;
+            let result = db.list(Filter {
+                origin: "::1".into(),
+                ..Default::default()
+            })?;
+            assert_eq!(result["items"][0]["id"], "old");
+            assert!(result["stats"]["received"].is_null());
+            assert_eq!(result["stats"]["p95"], 2);
+        }
+        Ok(())
+    }
+    #[test]
+    fn filters_percentiles_and_legacy_rows() -> Result<()> {
+        let mut db = Database::open(Path::new(":memory:"))?;
+        let mut batch = vec![];
+        for n in 1..=20 {
+            let mut e = new_entry("MCP", "::1".into(), "gui_observe".into());
+            e.duration = n;
+            e.response_bytes = Some(n * 100);
+            e.client_name = Some("Codex".into());
+            batch.push(e);
+        }
+        db.insert(&batch)?;
+        let res = db.list(Filter {
+            sort: "sent".into(),
+            client: "code".into(),
+            ..Default::default()
+        })?;
+        assert_eq!(res["stats"]["p95"], 19);
+        assert_eq!(res["stats"]["sent"], 21000);
+        assert_eq!(res["items"][0]["response_bytes"], 2000);
+        assert_eq!(
+            db.list(Filter {
+                kind: "large".into(),
+                large: 2000,
+                ..Default::default()
+            })?["stats"]["total"],
+            1
+        );
+        let old: Entry = serde_json::from_str(r#"{"duration":3}"#)?;
+        assert_eq!(old.request_bytes, None);
+        Ok(())
+    }
     #[test]
     fn reopen_filter_page_and_expire() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -377,7 +631,7 @@ mod tests {
             if i == 1 {
                 entry.timestamp -= 31 * 86400000
             }
-            batch.push(Pending { entry, done: None });
+            batch.push(entry);
         }
         db.insert(&batch)?;
         drop(db);

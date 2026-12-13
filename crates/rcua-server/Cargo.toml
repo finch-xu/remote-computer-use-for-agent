@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3.workspace = true
+http-body = "1"
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true

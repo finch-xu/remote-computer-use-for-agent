@@ -54,6 +54,35 @@ Open `http://<host-lan-ip>:9527` from any browser on your LAN (or use the deskto
 - **Desktop startup** is opt-in and local to the desktop client. Login launches default to hidden and paused. Opening the app again brings the existing instance forward. Use the tray to resume, open the monitor, inspect logs or quit.
 - **Environment checks** reflect the host, not the browser. Only macOS requests Accessibility and Screen Recording grants. On Windows, run in a signed-in desktop session; the reminder does not verify session access. On Linux, check the graphical session and `DISPLAY` if desktop access is unconfirmed.
 
+#### Request diagnostics and screenshots
+
+Use **App settings → Client credentials** to issue one named bearer token per trusted agent. Copy the secret when issued. Revoking the alias or rotating the main token invalidates it. These are powerful credentials for MCP and tool calls, including scripts and peer forwarding. They cannot administer the console. Application labels from MCP initialization, SDK headers and recognized user agents are self-reported. The socket IP identifies the immediate connection. The same trace ID links both sides of a peer call.
+
+**Request logs** shows server processing time, nearest-rank P95, HTTP body byte counts and image statistics. Image bytes are measured before Base64 encoding. Response bytes include the encoded image and JSON envelope. Totals exclude headers, transport overhead and monitor traffic. Old rows have no size measurements. Monitor throughput is a five-second average of frame message payloads. Static previews back off and identical images are suppressed by default. Preview capture uses a separate session and shares recent frames across viewers.
+
+**App settings → Screenshots and performance** configures the node defaults. The optional `image` object works with `gui_observe`, `gui_act_and_observe` and `app_launch` over REST and MCP. The Python and TypeScript SDKs accept the same object. The initial profiles are shown below.
+
+| Profile | Long edge | Encoding |
+| --- | --- | --- |
+| `auto` | 1600 px | JPEG Q85, retry at Q75 above 200 KiB |
+| `economy` | 1280 px | JPEG Q70 |
+| `hd` | 1920 px | JPEG Q92 |
+| `original` | Native | PNG |
+
+The target is a soft budget. Explicit `image.profile="auto"` allows one more resize attempt when the quality floor is insufficient and the grid is off. Legacy requests keep the driver pixel space. Pass `image.max_dimension` or legacy `max_width` to override the edge. The driver must support native capture for full-resolution crops.
+
+```python
+observation = client.observe(window_id="42", image={
+    "profile": "hd", "region": [100, 80, 600, 400]
+})
+result = client.act_and_observe(
+    [{"type": "click", "x": 120, "y": 90}],
+    window_id="42", frame_id=observation["image_info"]["frame_id"]
+)
+```
+
+A region uses native capture pixels in the order x, y, width, height. Pass the latest `image_info.frame_id` with screenshot coordinates (`frameId` in TypeScript), especially for cropped or rescaled images. rcua maps the points back to driver pixels. Observe again after a stale frame error. For text-only window reads use `include_screenshot=false` and optionally `since="latest"` for an accessibility diff. Older drivers may return a full tree or still capture internally. Actions can still capture internally for visual settling even without an output image.
+
 ### 3. Connect Your Coding Agent (MCP)
 
 **Option A — Streamable HTTP (Direct):**

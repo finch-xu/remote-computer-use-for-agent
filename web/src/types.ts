@@ -37,7 +37,25 @@ export interface PeerConfig {
   enabled: boolean;
 }
 
+export interface PerformanceSettings {
+  profile: 'auto' | 'economy' | 'hd' | 'original';
+  max_dimension: number;
+  target_kib: number;
+  quality: number;
+  min_quality: number;
+  allow_hd: boolean;
+  preview_quality: number;
+  adaptive_preview: boolean;
+  skip_duplicates: boolean;
+  slow_ms: number;
+  large_kib: number;
+  log_client: boolean;
+  log_bytes: boolean;
+  log_timings: boolean;
+}
 export interface NodeConfig {
+  client_keys?: Record<string,string>;
+  performance?: PerformanceSettings;
   node_name: string;
   listen_host: string;
   listen_port: number;
@@ -186,6 +204,28 @@ export interface PreviewWindow {
   bounds: { width: number; height: number };
 }
 export interface RequestEntry {
+  credential?: string;
+  client_name?: string;
+  client_version?: string;
+  client_id?: string;
+  node?: string;
+  peer?: string;
+  via?: string;
+  trace_id?: string;
+  http_status?: number;
+  request_bytes?: number;
+  response_bytes?: number;
+  image_bytes?: number;
+  image_base64_bytes?: number;
+  gui?: {
+    capture_count: number;
+    timings: Record<string, number>;
+    image_info?: {
+      profile: string; format: string; quality?: number;
+      width: number; height: number; original_width?: number; original_height?: number;
+      region: number[];
+    };
+  };
   id: string;
   timestamp: number;
   source: string;
@@ -199,7 +239,7 @@ export interface RequestEntry {
 }
 export interface RequestPage {
   items: RequestEntry[];
-  stats: { total: number; success: number; blocked: number; avg: number | null };
+  stats: { total: number; success: number; blocked: number; avg: number | null; p95?: number; sent?: number; received?: number; image?: number };
   limits: { days: number; mb: number };
   bytes: number;
 }
