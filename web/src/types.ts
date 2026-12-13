@@ -130,6 +130,7 @@ export interface BrowseResponse {
 
 export interface MonitorFrame {
   event: "frame";
+  window?: PreviewWindow;
   timestamp: string;
   mime: string;
   data_b64: string;
@@ -175,4 +176,30 @@ export interface CrashSummaryResponse {
   frames_captured: number;
   flight_record_mime?: string | null;
   flight_record_b64?: string | null;
+}
+
+export interface PreviewWindow {
+  window_id: string;
+  pid: number;
+  app_name: string;
+  title: string;
+  bounds: { width: number; height: number };
+}
+export interface RequestEntry {
+  id: string;
+  timestamp: number;
+  source: string;
+  origin: string;
+  operation: string;
+  status: 'ok' | 'failed' | 'blocked';
+  duration: number;
+  target: string;
+  actions: string[];
+  reason: string;
+}
+export interface RequestPage {
+  items: RequestEntry[];
+  stats: { total: number; success: number; blocked: number; avg: number | null };
+  limits: { days: number; mb: number };
+  bytes: number;
 }

@@ -38,3 +38,8 @@
   .monitor-grid .panel-head { min-height: 36px; }
   .processes { max-height: max(38px, 36%); }
 }
+.preview.expanded { position:fixed; inset:0; z-index:30; border-radius:0; }
+.screen > svg { position:absolute; inset:0; width:100%; height:100%; }
+.preview footer { gap:10px; }
+.monitor-grid .preview .panel-head { padding-block:6px; }
+.timeline > .btn { margin:8px; }

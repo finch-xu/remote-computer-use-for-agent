@@ -1,7 +1,8 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { AppWindow, ChevronDown, CodeXml, Languages, LayoutDashboard, LogOut, Monitor, Moon, Network, OctagonAlert, PanelLeft, Pause, Play, Radio, ShieldCheck, Sun, TriangleAlert } from 'lucide-react';
+import { listen } from "@tauri-apps/api/event";
+import { Settings, ScrollText, AppWindow, ChevronDown, CodeXml, Languages, LayoutDashboard, LogOut, Monitor, Moon, Network, OctagonAlert, PanelLeft, Pause, Play, Radio, ShieldCheck, Sun, TriangleAlert } from 'lucide-react';
 import { bootstrapConnection, clearWebToken, type ConnectionContext, RcuaApi, saveWebToken, syncNativeTrayLocale } from './api';
 import { LANGUAGE_STORAGE_KEY, normalizeLanguage } from './i18n';
 import { useTheme, type Appearance } from './hooks/useTheme';
@@ -11,8 +12,10 @@ import MonitorPage from './pages/Monitor';
 import Policy from './pages/Policy';
 import Peers from './pages/Peers';
 
+import Requests from './pages/Requests';
+import Preferences from './pages/Preferences';
 const QuickTest = lazy(() => import('./pages/QuickTest'));
-const navigation = { dashboard: LayoutDashboard, monitor: Radio, peers: Network, policy: ShieldCheck, sandbox: CodeXml };
+const navigation = { dashboard: LayoutDashboard, peers: Network, monitor: Radio, logs: ScrollText, sandbox: CodeXml, policy: ShieldCheck, settings: Settings };
 type Tab = keyof typeof navigation;
 const themes = { system: Monitor, light: Sun, dark: Moon };
 
@@ -39,21 +42,38 @@ export default function App() {
       }
     }).catch(setBootstrapError);
   }, [i18n]);
-  useEffect(() => {
-    document.documentElement.lang = i18n.language;
-    document.title = t('app.title');
-    syncNativeTrayLocale({
-      window_title: t('tray.windowTitle'), tooltip: t('tray.tooltip'), open_window: t('tray.openWindow'),
-      pause_resume: t('tray.pauseResume'), kill_switch: t('tray.killSwitch'), quit: t('tray.quit'),
-    });
-  }, [i18n.language, t]);
-
+  const [trayRevision,refreshTray]=useState(0);
+  useEffect(()=>{
+    if(!connection?.isDesktop)return;
+    const handlers=[listen<Tab>('navigate',e=>setTab(e.payload)),listen('startup-changed',()=>{
+      refreshTray(n=>n+1);
+      client.invalidateQueries({queryKey:['desktop']});
+    })];
+    return ()=>{handlers.forEach(handler=>handler.then(stop=>stop()))};
+  },[connection,client]);
   const api = useMemo(() => connection && new RcuaApi(connection), [connection]);
   const node = useQuery({
     queryKey: ['node-info', api?.token], queryFn: () => api!.getNodeInfo(),
     enabled: !!api?.token, retry: false, refetchInterval: 4000,
   });
   const info = node.data;
+  const today = useQuery({
+    queryKey: ['requests', 'today', api?.token],
+    queryFn: async () => (await api!.requests({ since: String(new Date().setHours(0,0,0,0)), limit: '1' })).stats.total,
+    enabled: !!info && !!api?.isDesktop, refetchInterval: 60000,
+  });
+  useEffect(() => {
+    document.documentElement.lang = i18n.language;
+    document.title = t('app.title');
+    syncNativeTrayLocale({
+      monitor:t('nav.monitor'), logs:t('nav.logs'),settings:t('nav.settings'),startup:t('prefs.autostart'),
+      status: info ? t('status.'+info.control_state) + (today.data == null ? '' : ' · '+t('tray.today',{count:today.data})) : t('app.connecting'),
+      window_title: t('tray.windowTitle'), tooltip: t('tray.tooltip'), open_window: t('tray.openWindow'),
+      pause_resume: t('tray.pauseResume'), kill_switch: t('tray.killSwitch'), quit: t('tray.quit'),
+    });
+  }, [i18n.language, t, info?.control_state, today.data, trayRevision]);
+
+
   const config = useQuery({
     queryKey: ['config', api?.token], queryFn: () => api!.getConfig(), enabled: !!info, retry: false,
   });
@@ -156,7 +176,9 @@ export default function App() {
       <main key={tab} className={tab === 'monitor' ? 'monitor-view' : ''}>
         {!info ? (!node.isError && loading) : <Suspense fallback={loading}>
           {tab === 'dashboard' && <Dashboard info={info} api={api} configure={() => { setDriverFocus(true); setTab('policy'); }} />}
-          {tab === 'monitor' && <MonitorPage api={api} />}
+          {tab === 'monitor' && <MonitorPage api={api} openLogs={()=>setTab('logs')} />}
+          {tab === 'logs' && <Requests api={api} />}
+          {tab === 'settings' && <Preferences api={api} refresh={()=>refreshTray(n=>n+1)} />}
           {tab === 'peers' && <Peers api={api} />}
           {tab === 'policy' && (config.data ? <Policy api={api} config={config.data} onTokenRotated={authenticate} driverFocus={driverFocus} /> : config.error ? <ErrorText error={config.error} /> : loading)}
           {tab === 'sandbox' && <QuickTest api={api} info={info} />}

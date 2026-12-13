@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as tauriOpenDialog } from "@tauri-apps/plugin-dialog";
 import type {
-  AuditEvent,
+  AuditEvent, PreviewWindow, RequestPage,
   BrowseResponse,
   CrashSummaryResponse,
   DiscoveredPeer,
@@ -52,7 +52,7 @@ export async function syncNativeTrayLocale(labels: {
   open_window: string;
   pause_resume: string;
   kill_switch: string;
-  quit: string;
+  quit: string; monitor: string; logs: string; settings: string; status: string; startup: string;
 }): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
@@ -233,6 +233,14 @@ export class RcuaApi {
       max_width: 1280,
     });
   }
+
+  requests(filter: Record<string,string> = {}) {
+    return this.request<RequestPage>("GET", "/api/requests?" + new URLSearchParams(filter));
+  }
+
+  clearRequests() { return this.request("DELETE", "/api/requests"); }
+  setLimits(limits: RequestPage["limits"]) { return this.request("PUT", "/api/requests", limits); }
+  windows() { return this.request<{windows:PreviewWindow[]}>("GET", "/api/apps/windows"); }
 
   monitorWsUrl(): string {
     const tokenQ = encodeURIComponent(this.ctx.token);

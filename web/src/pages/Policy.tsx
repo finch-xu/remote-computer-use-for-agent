@@ -123,7 +123,6 @@ export default function Policy({ config, api, onTokenRotated, driverFocus }: Pro
       <section className="panel">
         <div className="panel-head"><h2><Settings />{t('policy.system')}</h2></div>
         <Switch label={t('policy.keepAwake')} checked={draft.keep_awake_on_session} change={checked => update({ keep_awake_on_session: checked })} />
-        <Switch label={t('policy.minimizeToTray')} checked={draft.minimize_to_tray} change={checked => update({ minimize_to_tray: checked })} />
         <div className="line"><button className="btn danger" disabled={dirty} onClick={() => setConfirm(true)}><KeyRound />{t('policy.rotateToken')}</button></div>
       </section>
     </fieldset>

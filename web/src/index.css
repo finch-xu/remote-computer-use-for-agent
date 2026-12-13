@@ -147,3 +147,12 @@ dialog .actions { justify-content: flex-end; }
   .workspace main { padding: 8px; }
   .panel-head { padding: 12px; }
 }
+
+.request-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
+.request-stats .panel { padding:14px 18px; font-variant-numeric:tabular-nums; }
+.request-table { width:100%; font-size:13px; text-align:left; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.request-table :is(th,td) { padding:12px; border-block:1px solid var(--border); }
+.request-table th { color:var(--muted); font-weight:500; background:var(--hover); }
+.request-table tr:hover { background:var(--hover); cursor:pointer; }
+.request-table button { color:var(--accent); font-family:ui-monospace,monospace; }
+@media(max-width:700px){ .request-stats { grid-template-columns:repeat(2,minmax(0,1fr)); } }

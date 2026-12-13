@@ -9,6 +9,19 @@ use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
 
+// Scope denial metadata to this request, even when several agents execute concurrently.
+tokio::task_local! { static DENIAL: std::cell::RefCell<Option<String>>; }
+pub async fn with_denial<F: std::future::Future>(future: F) -> (F::Output, Option<String>) {
+    DENIAL
+        .scope(std::cell::RefCell::new(None), async {
+            (future.await, DENIAL.with(|d| d.take()))
+        })
+        .await
+}
+fn denied(kind: &str) {
+    let _ = DENIAL.try_with(|d| *d.borrow_mut() = Some(kind.into()));
+}
+
 const MAX_AUDIT_EVENTS: usize = 300;
 
 /// Always-blocked sensitive path segments/suffixes, even if the user adds their home directory.
@@ -148,7 +161,13 @@ impl PolicyEngine {
 
     pub fn update_policy(&self, policy: PolicyConfig) {
         *self.policy.write() = policy;
-        self.record_audit("policy_update", "Host policy configuration updated", true, None, None);
+        self.record_audit(
+            "policy_update",
+            "Host policy configuration updated",
+            true,
+            None,
+            None,
+        );
     }
 
     pub fn control_state(&self) -> RuntimeControlState {
@@ -169,8 +188,14 @@ impl PolicyEngine {
     pub fn ensure_active(&self) -> Result<(), PolicyError> {
         match *self.control_state.read() {
             RuntimeControlState::Running => Ok(()),
-            RuntimeControlState::Paused => Err(PolicyError::Paused),
-            RuntimeControlState::Killed => Err(PolicyError::Killed),
+            RuntimeControlState::Paused => {
+                denied("paused");
+                Err(PolicyError::Paused)
+            }
+            RuntimeControlState::Killed => {
+                denied("killed");
+                Err(PolicyError::Killed)
+            }
         }
     }
 
@@ -194,6 +219,9 @@ impl PolicyEngine {
         detail: Option<String>,
         highlight_point: Option<(i32, i32)>,
     ) -> AuditEvent {
+        if !allowed {
+            denied(kind);
+        }
         let ev = AuditEvent {
             id: Uuid::new_v4().to_string(),
             timestamp: Utc::now(),
@@ -218,7 +246,11 @@ impl PolicyEngine {
 
     /// Resolve a path safely (canonicalizing the deepest existing ancestor to defeat symlink escapes)
     /// and verify it resides inside an authorized workspace root and does not touch sensitive paths.
-    pub fn validate_path(&self, raw_path: &str, require_write: bool) -> Result<PathBuf, PolicyError> {
+    pub fn validate_path(
+        &self,
+        raw_path: &str,
+        require_write: bool,
+    ) -> Result<PathBuf, PolicyError> {
         self.ensure_active()?;
         let expanded = expand_tilde(raw_path);
         let resolved = resolve_with_existing_ancestor(&expanded);
@@ -394,10 +426,7 @@ impl PolicyEngine {
         Ok((valid_cwd, clamped_timeout))
     }
 
-    pub fn filter_env(
-        &self,
-        extra_env: &HashMap<String, String>,
-    ) -> HashMap<String, String> {
+    pub fn filter_env(&self, extra_env: &HashMap<String, String>) -> HashMap<String, String> {
         let policy = self.policy.read();
         let mut out = HashMap::new();
         for key in &policy.env_passthrough {

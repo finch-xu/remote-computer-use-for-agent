@@ -84,7 +84,10 @@ impl UnavailableCuaDriver {
     }
 
     fn err(&self) -> anyhow::Error {
-        anyhow!("cua-driver unavailable (background CUA mode only): {}", self.reason)
+        anyhow!(
+            "cua-driver unavailable (background CUA mode only): {}",
+            self.reason
+        )
     }
 }
 
@@ -202,7 +205,10 @@ impl CuaMcpSession {
             "params": {}
         });
         let _ = session.send_json(&notif).await;
-        tracing::info!("Initialized persistent cua-driver MCP sidecar: {}", binary.display());
+        tracing::info!(
+            "Initialized persistent cua-driver MCP sidecar: {}",
+            binary.display()
+        );
         Ok(session)
     }
 
@@ -314,8 +320,8 @@ impl CuaMcpClient {
                     }
                     let result = resp.get("result").cloned().unwrap_or(Value::Null);
                     if result.get("isError").and_then(Value::as_bool) == Some(true) {
-                        let msg = extract_text_content(&result)
-                            .unwrap_or_else(|| result.to_string());
+                        let msg =
+                            extract_text_content(&result).unwrap_or_else(|| result.to_string());
                         return Err(anyhow!("cua-driver '{tool}' failed: {msg}"));
                     }
                     return Ok(result);
@@ -495,7 +501,11 @@ impl GuiDriver for CuaDriverAdapter {
             let is_minimized = r
                 .get("minimized")
                 .and_then(Value::as_bool)
-                .unwrap_or_else(|| !r.get("is_on_screen").and_then(Value::as_bool).unwrap_or(true));
+                .unwrap_or_else(|| {
+                    !r.get("is_on_screen")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true)
+                });
 
             out.push(WindowInfo {
                 window_id: wid,
@@ -799,6 +809,13 @@ impl GuiDriver for CuaDriverAdapter {
     }
 }
 
+#[derive(Clone)]
+struct Followed {
+    window: WindowInfo,
+    at: Instant,
+    point: Option<(i32, i32)>,
+}
+
 /// High-level GUI orchestrator combining PolicyEngine, ProcessManager, Flight Recorder,
 /// and the hot-reloadable `cua-driver` background engine.
 #[derive(Clone)]
@@ -806,6 +823,9 @@ pub struct GuiEngine {
     policy: Arc<PolicyEngine>,
     processes: ProcessManager,
     driver: Arc<RwLock<Arc<dyn GuiDriver>>>,
+    followed: Arc<RwLock<Option<Followed>>>,
+    preview_driver: Arc<RwLock<Arc<dyn GuiDriver>>>,
+    preview_lock: Arc<AsyncMutex<()>>,
     flight_frames: Arc<RwLock<VecDeque<RgbaImage>>>,
 }
 
@@ -815,10 +835,14 @@ impl GuiEngine {
         processes: ProcessManager,
         configured_cua_path: Option<&str>,
     ) -> Self {
+        let preview_driver = build_cua_driver(Arc::clone(&policy), configured_cua_path);
         let driver = build_cua_driver(Arc::clone(&policy), configured_cua_path);
         Self {
             policy,
             processes,
+            followed: Default::default(),
+            preview_lock: Default::default(),
+            preview_driver: Arc::new(RwLock::new(preview_driver)),
             driver: Arc::new(RwLock::new(driver)),
             flight_frames: Arc::new(RwLock::new(VecDeque::with_capacity(
                 FLIGHT_RECORDER_MAX_FRAMES,
@@ -830,6 +854,8 @@ impl GuiEngine {
     pub fn reload(&self, configured_cua_path: Option<&str>) {
         let next = build_cua_driver(Arc::clone(&self.policy), configured_cua_path);
         *self.driver.write() = next;
+        *self.preview_driver.write() = build_cua_driver(self.policy.clone(), configured_cua_path);
+        self.clear_preview();
     }
 
     fn current_driver(&self) -> Arc<dyn GuiDriver> {
@@ -888,11 +914,16 @@ impl GuiEngine {
 
         while Instant::now() < deadline {
             self.policy.ensure_active()?;
+            let win = self
+                .find_target_window(req.app_id.as_deref(), req.window_id.as_deref())
+                .await?;
+            if win.is_none() && (req.app_id.is_some() || req.window_id.is_some()) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            self.follow(win.as_ref(), None);
             match req.condition {
                 GuiWaitCondition::WindowReady => {
-                    let win = self
-                        .resolve_target_window(req.app_id.as_deref(), req.window_id.as_deref())
-                        .await?;
                     if let Some(w) = win {
                         return Ok(GuiWaitResult {
                             satisfied: true,
@@ -903,9 +934,6 @@ impl GuiEngine {
                     }
                 }
                 GuiWaitCondition::VisualStable => {
-                    let win = self
-                        .resolve_target_window(req.app_id.as_deref(), req.window_id.as_deref())
-                        .await?;
                     if let Ok((img, resolved)) = driver.capture_rgba(win.as_ref(), 1280).await {
                         if let Some(prev) = &prev_img {
                             if compute_visual_diff_ratio(prev, &img) < 0.001 {
@@ -928,9 +956,6 @@ impl GuiEngine {
                 }
                 GuiWaitCondition::TextPresent => {
                     let needle = req.text.as_deref().unwrap_or("").to_lowercase();
-                    let win = self
-                        .resolve_target_window(req.app_id.as_deref(), req.window_id.as_deref())
-                        .await?;
                     if let Ok(Some(tree)) = driver.accessibility_tree(win.as_ref()).await {
                         if !needle.is_empty() && tree.to_lowercase().contains(&needle) {
                             return Ok(GuiWaitResult {
@@ -983,6 +1008,7 @@ impl GuiEngine {
             .await?;
 
         let resolved_win = raw.window.or(target_window);
+        self.follow(resolved_win.as_ref(), None);
         let (screenshot_mime, screenshot_b64) = if req.include_screenshot {
             if let Some(mut img) = raw.image {
                 self.record_flight_frame(&img);
@@ -1036,6 +1062,7 @@ impl GuiEngine {
         self.policy
             .validate_gui_window_scope(target_window.as_ref())?;
 
+        self.follow(target_window.as_ref(), None);
         // 1. Capture pre-action baseline for visual diffing
         let before_img = driver
             .capture_rgba(target_window.as_ref(), 1280)
@@ -1056,6 +1083,7 @@ impl GuiEngine {
                 .await?
             {
                 last_highlight = Some(pt);
+                self.follow(target_window.as_ref(), Some(pt));
             }
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
@@ -1152,12 +1180,91 @@ impl GuiEngine {
         })
     }
 
-    /// Capture a lightweight JPEG preview frame for the LAN Web Console Live Monitor.
-    pub async fn capture_monitor_preview(&self) -> Result<(String, String, u32, u32)> {
-        let (img, _) = self.current_driver().capture_rgba(None, 960).await?;
-        self.record_flight_frame(&img);
-        let (mime, b64, w, h) = encode_jpeg_preview(&img, 960)?;
-        Ok((mime, b64, w, h))
+    fn follow(&self, window: Option<&WindowInfo>, point: Option<(i32, i32)>) {
+        *self.followed.write() = window.map(|w| Followed {
+            window: w.clone(),
+            at: Instant::now(),
+            point: point.map(|(x, y)| (x - w.bounds.x, y - w.bounds.y)),
+        });
+    }
+    pub fn clear_preview(&self) {
+        self.follow(None, None)
+    }
+    pub async fn preview(
+        &self,
+        mode: &str,
+        pid: u32,
+        id: &str,
+        size: u32,
+    ) -> std::result::Result<rcua_protocol::MonitorWsMessage, &'static str> {
+        use rcua_protocol::MonitorWsMessage;
+        let _guard = self.preview_lock.try_lock().map_err(|_| "busy")?;
+        self.policy.ensure_active().map_err(|_| "paused")?;
+        let driver = self.preview_driver.read().clone();
+        let mut point = None;
+        let mut generation = None;
+        let target = match mode {
+            "desktop" => None,
+            "fixed" if pid != 0 && !id.is_empty() => Some((pid, id.to_string())),
+            "follow" => {
+                let snapshot = self.followed.read().clone().ok_or("waiting")?;
+                if snapshot.at.elapsed() > Duration::from_secs(60) {
+                    return Err("idle");
+                }
+                if snapshot.at.elapsed() < Duration::from_millis(1800) {
+                    point = snapshot.point
+                }
+                generation = Some(snapshot.at);
+                Some((snapshot.window.pid, snapshot.window.window_id))
+            }
+            _ => return Err("waiting"),
+        };
+        let window = if let Some((pid, id)) = target {
+            let w = driver
+                .list_windows(Some(pid))
+                .await
+                .map_err(|_| "unavailable")?
+                .into_iter()
+                .find(|w| w.pid == pid && w.window_id == id)
+                .ok_or("closed")?;
+            if w.is_minimized {
+                return Err("minimized");
+            }
+            Some(w)
+        } else {
+            None
+        };
+        let allowed = || {
+            self.policy.ensure_active().is_ok()
+                && (self.policy.get_policy().gui_scope == rcua_protocol::GuiScopeMode::FullDesktop
+                    || window
+                        .as_ref()
+                        .is_some_and(|w| self.policy.managed_pids().contains(&w.pid)))
+        };
+        if !allowed() {
+            return Err("restricted");
+        }
+        let (img, _) = driver
+            .capture_rgba(window.as_ref(), size)
+            .await
+            .map_err(|_| "unavailable")?;
+        let (mime, data_b64, width, height) =
+            encode_jpeg_preview(&img, size).map_err(|_| "unavailable")?;
+        if !allowed() || !Arc::ptr_eq(&driver, &self.preview_driver.read()) {
+            return Err("restricted");
+        }
+        if generation.is_some() && self.followed.read().as_ref().map(|s| s.at) != generation {
+            return Err("waiting");
+        }
+        Ok(MonitorWsMessage::Frame {
+            window,
+            timestamp: chrono::Utc::now(),
+            mime,
+            data_b64,
+            width,
+            height,
+            highlight_point: point,
+        })
     }
 
     async fn resolve_target_window(
@@ -1165,19 +1272,38 @@ impl GuiEngine {
         app_id: Option<&str>,
         window_id: Option<&str>,
     ) -> Result<Option<WindowInfo>> {
+        let found = self.find_target_window(app_id, window_id).await?;
+        if found.is_none() && (app_id.is_some() || window_id.is_some()) {
+            self.clear_preview();
+            anyhow::bail!("target window is unavailable")
+        }
+        Ok(found)
+    }
+
+    async fn find_target_window(
+        &self,
+        app_id: Option<&str>,
+        window_id: Option<&str>,
+    ) -> Result<Option<WindowInfo>> {
         if app_id.is_none() && window_id.is_none() {
             return Ok(None);
         }
-        let pid = app_id
-            .and_then(|id| self.processes.get_process(id))
-            .map(|p| p.pid);
+        let pid = match app_id {
+            Some(id) => Some(
+                self.processes
+                    .get_process(id)
+                    .filter(|p| p.running)
+                    .ok_or_else(|| anyhow!("application is unavailable"))?
+                    .pid,
+            ),
+            None => None,
+        };
         let windows = self.current_driver().list_windows(pid).await?;
-        if let Some(wid) = window_id {
-            if let Some(found) = windows.iter().find(|w| w.window_id == wid) {
-                return Ok(Some(found.clone()));
-            }
-        }
-        Ok(windows.into_iter().find(|w| !w.is_minimized))
+        let found = windows.into_iter().find(|w| {
+            pid.is_none_or(|p| p == w.pid)
+                && window_id.map_or(!w.is_minimized, |id| id == w.window_id)
+        });
+        Ok(found)
     }
 }
 
@@ -1438,5 +1564,110 @@ mod tests {
 
         let decoded = extract_image_rgba(&result).unwrap().unwrap();
         assert_eq!(decoded.dimensions(), (4, 3));
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use rcua_protocol::{MonitorWsMessage, RuntimeControlState};
+    struct Fake;
+    #[async_trait]
+    impl GuiDriver for Fake {
+        fn name(&self) -> &str {
+            "mock"
+        }
+        async fn list_windows(&self, _: Option<u32>) -> Result<Vec<WindowInfo>> {
+            Ok((1..=3)
+                .map(|id| WindowInfo {
+                    pid: id,
+                    window_id: id.to_string(),
+                    title: String::new(),
+                    app_name: String::new(),
+                    bounds: WindowBounds {
+                        x: 50,
+                        y: 60,
+                        width: 300,
+                        height: 200,
+                        scale_factor: 1.0,
+                    },
+                    is_focused: id == 1,
+                    is_minimized: id == 3,
+                })
+                .collect())
+        }
+        async fn capture_rgba(
+            &self,
+            w: Option<&WindowInfo>,
+            _: u32,
+        ) -> Result<(RgbaImage, Option<WindowInfo>)> {
+            assert!(w.is_some(), "unexpected desktop fallback");
+            Ok((RgbaImage::new(32, 32), w.cloned()))
+        }
+        async fn observe_raw(
+            &self,
+            _: Option<&WindowInfo>,
+            _: bool,
+            _: bool,
+            _: u32,
+        ) -> Result<RawObservation> {
+            unreachable!()
+        }
+        async fn accessibility_tree(&self, _: Option<&WindowInfo>) -> Result<Option<String>> {
+            unreachable!()
+        }
+        async fn perform_action(
+            &self,
+            _: &GuiAction,
+            _: Option<&WindowInfo>,
+        ) -> Result<Option<(i32, i32)>> {
+            unreachable!()
+        }
+    }
+    #[tokio::test]
+    async fn follows_background_window_and_fails_closed() {
+        let policy = Arc::new(PolicyEngine::new(Default::default()));
+        let gui = GuiEngine::new(policy.clone(), ProcessManager::new(policy.clone()), None);
+        *gui.preview_driver.write() = Arc::new(Fake);
+        *gui.driver.write() = Arc::new(Fake);
+        assert_eq!(
+            gui.preview("follow", 0, "", 960).await.unwrap_err(),
+            "waiting"
+        );
+        assert_eq!(
+            gui.preview("desktop", 0, "", 960).await.unwrap_err(),
+            "restricted"
+        );
+        let windows = Fake.list_windows(None).await.unwrap();
+        gui.follow(Some(&windows[1]), Some((80, 100)));
+        assert_eq!(
+            gui.preview("follow", 0, "", 960).await.unwrap_err(),
+            "restricted"
+        );
+        policy.register_managed_pid(2);
+        let frame = gui.preview("follow", 0, "", 960).await.unwrap();
+        assert!(
+            matches!(frame,MonitorWsMessage::Frame{window:Some(w),highlight_point:Some((30,40)),..} if w.pid==2)
+        );
+        assert_eq!(
+            gui.preview("fixed", 1, "2", 960).await.unwrap_err(),
+            "closed"
+        );
+        assert_eq!(
+            gui.preview("fixed", 3, "3", 960).await.unwrap_err(),
+            "minimized"
+        );
+        gui.followed.write().as_mut().unwrap().at -= Duration::from_secs(61);
+        assert_eq!(gui.preview("follow", 0, "", 960).await.unwrap_err(), "idle");
+        assert!(gui.resolve_target_window(None, Some("99")).await.is_err());
+        assert_eq!(
+            gui.preview("follow", 0, "", 960).await.unwrap_err(),
+            "waiting"
+        );
+        policy.set_control_state(RuntimeControlState::Paused);
+        assert_eq!(
+            gui.preview("fixed", 2, "2", 960).await.unwrap_err(),
+            "paused"
+        );
     }
 }

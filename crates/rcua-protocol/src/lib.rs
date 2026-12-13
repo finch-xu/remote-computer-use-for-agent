@@ -741,6 +741,20 @@ pub struct AuditEvent {
     pub highlight_point: Option<(i32, i32)>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RequestEntry {
+    pub id: String,
+    pub timestamp: i64,
+    pub source: String,
+    pub origin: String,
+    pub operation: String,
+    pub status: String,
+    pub duration: u64,
+    pub target: String,
+    pub actions: Vec<String>,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum MonitorWsMessage {
@@ -750,7 +764,14 @@ pub enum MonitorWsMessage {
     Audit {
         item: AuditEvent,
     },
+    Request {
+        item: RequestEntry,
+    },
+    PreviewStatus {
+        status: String,
+    },
     Frame {
+        window: Option<WindowInfo>,
         timestamp: DateTime<Utc>,
         mime: String,
         data_b64: String,

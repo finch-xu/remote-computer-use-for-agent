@@ -1,4 +1,5 @@
 pub mod config;
+mod logs;
 pub mod mcp;
 pub mod mdns;
 
@@ -24,9 +25,8 @@ use rcua_process::ProcessManager;
 use rcua_protocol::{
     generate_auth_token, AppLaunchRequest, AppLaunchResult, CrashSummaryResponse, DiscoveredPeer,
     FsEntry, GuiActAndObserveRequest, GuiObserveRequest, GuiWaitRequest, MonitorWsMessage,
-    NodeConfig, NodeInfo, PeerConfig, ProcessExecRequest, ProcessStartRequest,
-    RuntimeControlState, ScriptRunRequest, ScriptRunResult, SyncApplyRequest, SyncPlanRequest,
-    ToolchainInfo,
+    NodeConfig, NodeInfo, PeerConfig, ProcessExecRequest, ProcessStartRequest, RuntimeControlState,
+    ScriptRunRequest, ScriptRunResult, SyncApplyRequest, SyncPlanRequest, ToolchainInfo,
 };
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -52,6 +52,7 @@ struct CachedHostProbes {
 
 #[derive(Clone)]
 pub struct AppState {
+    logs: logs::Logs,
     pub config: Arc<RwLock<NodeConfig>>,
     pub config_path: Arc<PathBuf>,
     pub policy: Arc<PolicyEngine>,
@@ -81,6 +82,10 @@ impl AppState {
         };
 
         Self {
+            logs: logs::Logs::open(
+                &config_path.with_extension("requests.sqlite3"),
+                events_tx.clone(),
+            ),
             config: Arc::new(RwLock::new(cfg)),
             config_path: Arc::new(config_path),
             policy,
@@ -180,7 +185,9 @@ impl AppState {
         }
         config::save_config(&next, &self.config_path)?;
         self.policy.update_policy(next.policy.clone());
-        self.gui.reload(next.cua_driver_path.as_deref());
+        if self.config.read().cua_driver_path != next.cua_driver_path {
+            self.gui.reload(next.cua_driver_path.as_deref());
+        }
         {
             let mut ka = self.keep_awake.write();
             if next.keep_awake_on_session && ka.is_none() {
@@ -195,6 +202,10 @@ impl AppState {
 
     pub fn set_control_state(&self, state: RuntimeControlState) -> usize {
         self.policy.set_control_state(state);
+        self.logs.control(state);
+        if state != RuntimeControlState::Running {
+            self.gui.clear_preview();
+        }
         let killed = if state == RuntimeControlState::Killed {
             self.processes.kill_all()
         } else {
@@ -272,7 +283,10 @@ impl AppState {
                 let file = self.policy.validate_path(raw_path, false)?;
                 let text = std::fs::read_to_string(&file)?;
                 let capped = if text.len() > 128_000 {
-                    format!("{}...[truncated]", &text[..text.floor_char_boundary(128_000)])
+                    format!(
+                        "{}...[truncated]",
+                        &text[..text.floor_char_boundary(128_000)]
+                    )
                 } else {
                     text
                 };
@@ -312,6 +326,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/control/pause", post(api_control_pause))
         .route("/api/control/resume", post(api_control_resume))
         .route("/api/control/kill", post(api_control_kill))
+        .route(
+            "/api/requests",
+            get(logs::list).delete(logs::clear).put(logs::limits),
+        )
         .route("/api/audit", get(api_audit))
         .route("/api/fs/browse", get(api_fs_browse))
         .route("/api/sync/plan", post(api_sync_plan))
@@ -358,7 +376,12 @@ pub async fn start_server(state: AppState) -> Result<(SocketAddr, tokio::task::J
     let router = build_router(state);
 
     let handle = tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, router).await {
+        if let Err(err) = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        {
             tracing::error!("rcua HTTP server error: {err}");
         }
     });
@@ -394,7 +417,7 @@ async fn auth_middleware(
         .unwrap_or(false);
 
     if header_ok || query_ok {
-        Ok(next.run(req).await)
+        Ok(logs::track(req, next, &state).await)
     } else {
         Err(StatusCode::UNAUTHORIZED)
     }
@@ -517,7 +540,9 @@ async fn api_delete_peer(
     state
         .update_config(cfg)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(json!({ "deleted": before != state.config.read().peers.len() })))
+    Ok(Json(
+        json!({ "deleted": before != state.config.read().peers.len() }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -604,9 +629,7 @@ async fn api_fs_browse(Query(q): Query<BrowseQuery>) -> Result<Json<Value>, (Sta
         }
     }
     dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    let parent = target
-        .parent()
-        .map(|p| p.to_string_lossy().to_string());
+    let parent = target.parent().map(|p| p.to_string_lossy().to_string());
     Ok(Json(json!({
         "path": target.to_string_lossy(),
         "parent": parent,
@@ -645,6 +668,7 @@ async fn api_process_exec(
         .exec(req)
         .await
         .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    logs::exit(res.exit_code, res.timed_out);
     Ok(Json(json!(res)))
 }
 
@@ -657,6 +681,7 @@ async fn api_process_start(
         .start_background(req)
         .await
         .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    logs::update(|e| e.target = format!("PID {}", res.pid));
     Ok(Json(json!(res)))
 }
 
@@ -674,7 +699,12 @@ async fn api_process_logs(
 ) -> Result<Json<Value>, (StatusCode, String)> {
     let res = state
         .processes
-        .logs(&id, q.cursor, q.max_lines.unwrap_or(120), q.filter.as_deref())
+        .logs(
+            &id,
+            q.cursor,
+            q.max_lines.unwrap_or(120),
+            q.filter.as_deref(),
+        )
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
     Ok(Json(json!(res)))
 }
@@ -698,6 +728,7 @@ async fn api_script_run(
         .run_script(req)
         .await
         .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    logs::exit(res.exit_code, res.timed_out);
     Ok(Json(json!(res)))
 }
 
@@ -709,6 +740,7 @@ async fn api_app_launch(
         .launch_app(req)
         .await
         .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    logs::update(|e| e.target = format!("PID {}", res.app.pid));
     Ok(Json(json!(res)))
 }
 
@@ -738,6 +770,9 @@ async fn api_gui_observe(
         .observe(req)
         .await
         .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    if let Some(w) = &res.window {
+        logs::target(w)
+    }
     Ok(Json(json!(res)))
 }
 
@@ -745,11 +780,15 @@ async fn api_gui_act(
     State(state): State<AppState>,
     Json(req): Json<GuiActAndObserveRequest>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
+    logs::actions(&req);
     let res = state
         .gui
         .act_and_observe(req)
         .await
         .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    if let Some(w) = &res.window {
+        logs::target(w)
+    }
     Ok(Json(json!(res)))
 }
 
@@ -762,6 +801,12 @@ async fn api_gui_wait(
         .wait_for(req)
         .await
         .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    if !res.satisfied {
+        logs::exit(0, true)
+    }
+    if let Some(w) = &res.window {
+        logs::target(w)
+    }
     Ok(Json(json!(res)))
 }
 
@@ -775,35 +820,54 @@ async fn api_crash_summary(
     Ok(Json(json!(res)))
 }
 
-async fn ws_monitor(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_monitor_ws(socket, state))
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PreviewQuery {
+    mode: String,
+    pid: u32,
+    window: String,
+    interval: u64,
+    size: u32,
 }
 
-async fn handle_monitor_ws(mut socket: WebSocket, state: AppState) {
-    let mut rx = state.events_tx.subscribe();
-    let mut interval = tokio::time::interval(Duration::from_millis(1200));
+async fn ws_monitor(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Query(q): Query<PreviewQuery>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_monitor_ws(socket, state, q))
+}
 
+async fn handle_monitor_ws(mut socket: WebSocket, state: AppState, q: PreviewQuery) {
+    let mut rx = state.events_tx.subscribe();
+    let mut interval = tokio::time::interval(Duration::from_millis(match q.interval {
+        500 | 2000 | 5000 => q.interval,
+        _ => 1000,
+    }));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mode = if q.mode.is_empty() { "follow" } else { &q.mode };
+    let size = match q.size {
+        640 | 1280 | 1600 => q.size,
+        _ => 960,
+    };
+    // Keep receiving control events even when the driver is slow.
+    let mut pending = None;
     loop {
         tokio::select! {
-            _ = interval.tick() => {
-                if let Ok((mime, data_b64, width, height)) = state.gui.capture_monitor_preview().await {
-                    let highlight = state.policy.recent_audit_events(1).first().and_then(|e| e.highlight_point);
-                    let msg = MonitorWsMessage::Frame {
-                        timestamp: Utc::now(),
-                        mime,
-                        data_b64,
-                        width,
-                        height,
-                        highlight_point: highlight,
-                    };
-                    if let Ok(text) = serde_json::to_string(&msg) {
-                        if socket.send(Message::Text(text.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                }
+            _ = interval.tick(), if mode!="off" && pending.is_none() => {
+                pending=Some(Box::pin(state.gui.preview(mode,q.pid,&q.window,size)));
             }
-            Ok(ev) = rx.recv() => {
+            result=async {pending.as_mut().unwrap().await}, if pending.is_some()=>{
+                pending=None;
+                let msg=match result {
+                    Ok(frame)=>frame,
+                    Err("busy")=>continue,
+                    Err(status)=>MonitorWsMessage::PreviewStatus{status:status.into()}
+                };
+                if socket.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await.is_err(){break}
+            }
+            event = rx.recv() => {
+                let Ok(ev)=event else {break};
                 if let Ok(text) = serde_json::to_string(&ev) {
                     if socket.send(Message::Text(text.into())).await.is_err() {
                         break;

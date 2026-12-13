@@ -79,7 +79,36 @@ pub async fn handle_mcp_post(
                 .and_then(|obj| obj.remove("_peer"))
                 .and_then(|v| v.as_str().map(str::to_string));
 
-            if let Some(peer_key) = target_peer {
+            super::logs::update(|e| {
+                e.operation = match name {
+                    "node_info"
+                    | "node_list_peers"
+                    | "workspace_fs"
+                    | "process_exec"
+                    | "process_start"
+                    | "process_logs"
+                    | "process_stop"
+                    | "script_run"
+                    | "app_launch"
+                    | "app_windows"
+                    | "gui_observe"
+                    | "gui_act_and_observe"
+                    | "gui_wait"
+                    | "debug_crash_summary"
+                    | "debug_cdp" => name,
+                    _ => "unknown_tool",
+                }
+                .into();
+                if target_peer.is_some() {
+                    e.source = "Peer".into()
+                }
+            });
+            if let Err(error) = state.policy.ensure_active() {
+                ok(
+                    id,
+                    json!({"isError":true,"content":[{"type":"text","text":error.to_string()}]}),
+                )
+            } else if let Some(peer_key) = target_peer {
                 match forward_tool_to_peer(&state, &peer_key, name, args).await {
                     Ok(tool_result) => ok(id, tool_result),
                     Err(err) => ok(
@@ -106,6 +135,17 @@ pub async fn handle_mcp_post(
         other => err_resp(id, -32601, format!("Method not found: {other}")),
     };
 
+    if response
+        .result
+        .as_ref()
+        .and_then(|v| v["isError"].as_bool())
+        == Some(true)
+    {
+        super::logs::update(|e| {
+            e.status = "failed".into();
+            e.reason = "tool_error".into()
+        });
+    }
     Json(response).into_response()
 }
 
@@ -352,17 +392,23 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing path"))?;
-            let res = state.handle_workspace_fs(action, path, args.get("content").and_then(|v| v.as_str()))?;
+            let res = state.handle_workspace_fs(
+                action,
+                path,
+                args.get("content").and_then(|v| v.as_str()),
+            )?;
             Ok(text_result(&serde_json::to_string_pretty(&res)?))
         }
         "process_exec" => {
             let req: ProcessExecRequest = serde_json::from_value(args)?;
             let res = state.processes.exec(req).await?;
+            super::logs::exit(res.exit_code, res.timed_out);
             Ok(text_result(&serde_json::to_string_pretty(&res)?))
         }
         "process_start" => {
             let req: ProcessStartRequest = serde_json::from_value(args)?;
             let res = state.processes.start_background(req).await?;
+            super::logs::update(|e| e.target = format!("PID {}", res.pid));
             Ok(text_result(&serde_json::to_string_pretty(&res)?))
         }
         "process_logs" => {
@@ -370,7 +416,10 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
                 .get("proc_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing proc_id"))?;
-            let cursor = args.get("cursor").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let cursor = args
+                .get("cursor")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
             let max_lines = args
                 .get("max_lines")
                 .and_then(|v| v.as_u64())
@@ -390,11 +439,13 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
         "script_run" => {
             let req: ScriptRunRequest = serde_json::from_value(args)?;
             let res = state.run_script(req).await?;
+            super::logs::exit(res.exit_code, res.timed_out);
             Ok(text_result(&serde_json::to_string_pretty(&res)?))
         }
         "app_launch" => {
             let req: AppLaunchRequest = serde_json::from_value(args)?;
             let res = state.launch_app(req).await?;
+            super::logs::update(|e| e.target = format!("PID {}", res.app.pid));
             let mut content = vec![json!({
                 "type": "text",
                 "text": serde_json::to_string_pretty(&json!({
@@ -419,6 +470,9 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
         "gui_observe" => {
             let req: GuiObserveRequest = serde_json::from_value(args)?;
             let res = state.gui.observe(req).await?;
+            if let Some(w) = &res.window {
+                super::logs::target(w)
+            }
             let meta = json!({
                 "driver": res.driver,
                 "app_alive": res.app_alive,
@@ -442,7 +496,11 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
         }
         "gui_act_and_observe" => {
             let req: GuiActAndObserveRequest = serde_json::from_value(args)?;
+            super::logs::actions(&req);
             let res = state.gui.act_and_observe(req).await?;
+            if let Some(w) = &res.window {
+                super::logs::target(w)
+            }
             let meta = json!({
                 "driver": res.driver,
                 "actions_executed": res.actions_executed,
@@ -470,6 +528,12 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
         "gui_wait" => {
             let req: GuiWaitRequest = serde_json::from_value(args)?;
             let res = state.gui.wait_for(req).await?;
+            if !res.satisfied {
+                super::logs::exit(0, true)
+            }
+            if let Some(w) = &res.window {
+                super::logs::target(w)
+            }
             Ok(text_result(&serde_json::to_string_pretty(&res)?))
         }
         "debug_crash_summary" => {
@@ -582,6 +646,9 @@ async fn forward_tool_to_peer(
     } else if let Some(err) = body.get("error") {
         Err(anyhow::anyhow!("Peer '{}' MCP error: {err}", peer.name))
     } else {
-        Err(anyhow::anyhow!("Invalid MCP response from peer '{}'", peer.name))
+        Err(anyhow::anyhow!(
+            "Invalid MCP response from peer '{}'",
+            peer.name
+        ))
     }
 }

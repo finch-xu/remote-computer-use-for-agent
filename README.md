@@ -48,7 +48,10 @@ cargo run -p rcua-cli -- serve
 Open `http://<host-lan-ip>:9527` from any browser on your LAN (or use the desktop window directly) to configure authorized workspaces, inspect OS permissions, and copy your MCP config JSON.
 
 - **Appearance** defaults to System. Choose Light or Dark in the sidebar to override it on this client only.
-- **Live Monitor** keeps the preview in place while you scroll the activity log. When viewing older entries, use the new-event indicator to return to the latest entry.
+- **Live Monitor** follows the last window targeted by CUA on this node. It stops capturing after 60 seconds of inactivity. You can pin a window or explicitly select the desktop if the host policy permits it. Closing a target never switches the preview to desktop capture. Recent activity shows up to 200 requests from the last 15 minutes by default. Clearing this view leaves stored history intact.
+- **Request logs** provides filters, details and JSONL/CSV exports. The server stores request metadata, client IP addresses, process/window IDs and action summaries in a SQLite database next to the node configuration (normally `config.requests.sqlite3`). Typed text is reduced to a character count. Screenshots, raw payloads, command arguments, paths and window titles are excluded. Process stdout/stderr and the existing in-memory audit feed remain separate.
+- **App settings** controls preview quality, refresh interval and history retention. The default limits are 30 days and 200 MiB of live SQLite pages. Temporary WAL files can use additional space. Reducing limits can immediately remove old requests. Authenticated console users can query, export and clear the node's shared history.
+- **Desktop startup** is opt-in and local to the desktop client. Login launches default to hidden and paused. Opening the app again brings the existing instance forward. Use the tray to resume, open the monitor, inspect logs or quit.
 - **Environment checks** reflect the host, not the browser. Only macOS requests Accessibility and Screen Recording grants. On Windows, run in a signed-in desktop session; the reminder does not verify session access. On Linux, check the graphical session and `DISPLAY` if desktop access is unconfirmed.
 
 ### 3. Connect Your Coding Agent (MCP)

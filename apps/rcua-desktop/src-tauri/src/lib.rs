@@ -3,7 +3,8 @@ use rcua_server::{config::load_or_init_config, start_server, AppState};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 const TRAY_ID: &str = "rcua-tray";
@@ -23,11 +24,17 @@ struct TrayLocalePayload {
     pause_resume: String,
     kill_switch: String,
     quit: String,
+    monitor: String,
+    logs: String,
+    settings: String,
+    status: String,
+    startup: String,
 }
 
 struct DesktopRuntime {
     app_state: AppState,
     bound_port: u16,
+    prefs: std::sync::Mutex<Preferences>,
 }
 
 #[tauri::command]
@@ -53,57 +60,155 @@ fn sync_tray_locale(app: AppHandle, labels: TrayLocalePayload) -> Result<(), Str
             &labels.pause_resume,
             &labels.kill_switch,
             &labels.quit,
+            [
+                &labels.monitor,
+                &labels.logs,
+                &labels.settings,
+                &labels.status,
+                &labels.startup,
+            ],
         )
         .map_err(|e| e.to_string())?;
         tray.set_menu(Some(menu)).map_err(|e| e.to_string())?;
-        let _ = tray.set_tooltip(Some(labels.tooltip));
+        let _ = tray.set_tooltip(Some(format!("{} · {}", labels.tooltip, labels.status)));
+        if let Some(icon) = app.default_window_icon() {
+            let color = match app
+                .state::<DesktopRuntime>()
+                .app_state
+                .policy
+                .control_state()
+            {
+                RuntimeControlState::Running => [22, 185, 120, 255],
+                RuntimeControlState::Paused => [245, 165, 36, 255],
+                RuntimeControlState::Killed => [231, 55, 65, 255],
+            };
+            let (w, h) = (icon.width(), icon.height());
+            let mut rgba = icon.rgba().to_vec();
+            let radius = w.min(h) / 6;
+            for y in 0..2 * radius {
+                for x in 0..2 * radius {
+                    if x.abs_diff(radius).pow(2) + y.abs_diff(radius).pow(2) <= radius.pow(2) {
+                        let offset = (((h - 1 - y) * w + w - 1 - x) * 4) as usize;
+                        rgba[offset..offset + 4].copy_from_slice(&color);
+                    }
+                }
+            }
+            let _ = tray.set_icon(Some(tauri::image::Image::new_owned(rgba, w, h)));
+        }
     }
     Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Preferences {
+    autostart: bool,
+    hidden: bool,
+    accept: bool,
+    tray: bool,
+}
+fn show(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+fn desktop_preferences(
+    app: AppHandle,
+    rt: State<'_, DesktopRuntime>,
+    next: Option<Preferences>,
+) -> Result<Preferences, String> {
+    let mut prefs = rt.prefs.lock().map_err(|e| e.to_string())?;
+    let manager = app.autolaunch();
+    let enabled = manager.is_enabled().map_err(|e| e.to_string())?;
+    prefs.autostart = enabled;
+    if let Some(next) = next {
+        let path = rt.app_state.config_path.with_extension("desktop.json");
+        let save = |value: &Preferences| {
+            std::fs::write(&path, serde_json::to_vec_pretty(value).unwrap())
+                .map_err(|e| e.to_string())
+        };
+        save(&next)?;
+        if enabled != next.autostart {
+            if let Err(err) = if next.autostart {
+                manager.enable()
+            } else {
+                manager.disable()
+            } {
+                save(&prefs)?;
+                return Err(err.to_string());
+            }
+        }
+        *prefs = next;
+    }
+    Ok(prefs.clone())
 }
 
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
-    let (cfg, cfg_path) = load_or_init_config(None).expect("failed to load rcua config");
-    let app_state = AppState::from_config(cfg, cfg_path);
-    let server_state = app_state.clone();
-
-    let (bound_addr, _server_handle) = tauri::async_runtime::block_on(async move {
-        start_server(server_state)
-            .await
-            .expect("failed to bind rcua HTTP/MCP server")
-    });
-    tracing::info!("rcua embedded server listening on http://{bound_addr}");
-
-    let runtime = DesktopRuntime {
-        app_state: app_state.clone(),
-        bound_port: bound_addr.port(),
-    };
-
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|arg| arg == "--autostart") {
+                show(app)
+            }
+        }))
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .arg("--autostart")
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |_app, shortcut, event| {
                     if event.state() == ShortcutState::Pressed {
                         tracing::warn!("Global emergency kill shortcut triggered: {shortcut:?}");
-                        app_state.set_control_state(RuntimeControlState::Killed);
+                        _app.state::<DesktopRuntime>()
+                            .app_state
+                            .set_control_state(RuntimeControlState::Killed);
                     }
                 })
                 .build(),
         )
-        .manage(runtime)
         .invoke_handler(tauri::generate_handler![
+            desktop_preferences,
             get_local_bootstrap,
             sync_tray_locale
         ])
         .setup(|app| {
+            let (cfg, path) = load_or_init_config(None)?;
+            let auto = std::env::args().any(|arg| arg == "--autostart");
+            let prefs: Preferences = std::fs::read(path.with_extension("desktop.json"))
+                .ok()
+                .and_then(|data| serde_json::from_slice(&data).ok())
+                .unwrap_or(Preferences {
+                    autostart: false,
+                    hidden: true,
+                    accept: false,
+                    tray: cfg.minimize_to_tray,
+                });
+            let hidden = auto && prefs.hidden;
+            let app_state = AppState::from_config(cfg, path);
+            if auto && !prefs.accept {
+                app_state.set_control_state(RuntimeControlState::Paused);
+            }
+            let (addr, _server) = tauri::async_runtime::block_on(start_server(app_state.clone()))?;
+            app.manage(DesktopRuntime {
+                app_state,
+                bound_port: addr.port(),
+                prefs: std::sync::Mutex::new(prefs),
+            });
             setup_tray(app)?;
+            if !hidden {
+                show(app.handle());
+            }
             let kill_shortcut = Shortcut::new(
                 Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT),
                 Code::Escape,
@@ -118,10 +223,10 @@ pub fn run() {
                 let minimize = window
                     .app_handle()
                     .state::<DesktopRuntime>()
-                    .app_state
-                    .config
-                    .read()
-                    .minimize_to_tray;
+                    .prefs
+                    .lock()
+                    .map(|p| p.tray)
+                    .unwrap_or(true);
                 if minimize {
                     api.prevent_close();
                     let _ = window.hide();
@@ -138,12 +243,38 @@ fn build_tray_menu(
     pause_label: &str,
     kill_label: &str,
     quit_label: &str,
+    [monitor, logs, settings, status, startup]: [&str; 5],
 ) -> tauri::Result<Menu<tauri::Wry>> {
     let open_item = MenuItem::with_id(app, "open", open_label, true, None::<&str>)?;
     let pause_item = MenuItem::with_id(app, "pause", pause_label, true, None::<&str>)?;
     let kill_item = MenuItem::with_id(app, "kill", kill_label, true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
-    Menu::with_items(app, &[&open_item, &pause_item, &kill_item, &quit_item])
+    let status = MenuItem::with_id(app, "status", status, false, None::<&str>)?;
+    let monitor = MenuItem::with_id(app, "monitor", monitor, true, None::<&str>)?;
+    let logs = MenuItem::with_id(app, "logs", logs, true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", settings, true, None::<&str>)?;
+    let startup = tauri::menu::CheckMenuItem::with_id(
+        app,
+        "startup",
+        startup,
+        true,
+        app.autolaunch().is_enabled().unwrap_or(false),
+        None::<&str>,
+    )?;
+    Menu::with_items(
+        app,
+        &[
+            &status,
+            &open_item,
+            &monitor,
+            &logs,
+            &pause_item,
+            &kill_item,
+            &startup,
+            &settings,
+            &quit_item,
+        ],
+    )
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -154,17 +285,31 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
         "Pause / Resume Agent",
         "Emergency Kill Switch",
         "Quit rcua",
+        ["Monitor", "Requests", "Settings", "rcua", "Launch at login"],
     )?;
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip("rcua — Remote Computer Use for Agent")
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "open" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
+            "open" => show(app),
+            tab @ ("monitor" | "logs" | "settings") => {
+                show(app);
+                let _ = app.emit("navigate", tab);
+            }
+            "startup" => {
+                let rt = app.state::<DesktopRuntime>();
+                let result =
+                    desktop_preferences(app.clone(), rt.clone(), None).and_then(|mut prefs| {
+                        prefs.autostart = !prefs.autostart;
+                        desktop_preferences(app.clone(), rt, Some(prefs))
+                    });
+                if let Err(e) = result {
+                    tracing::warn!("Autostart: {e}");
+                    show(app);
+                    let _ = app.emit("navigate", "settings");
                 }
+                let _ = app.emit("startup-changed", ());
             }
             "pause" => {
                 let rt = app.state::<DesktopRuntime>();

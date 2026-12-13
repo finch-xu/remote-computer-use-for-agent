@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "visible": false,
         "title": "rcua — Remote Computer Use for Agent",
         "width": 1160,
         "height": 760,
