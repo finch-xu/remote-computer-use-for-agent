@@ -1,3 +1,4 @@
+mod updates;
 use rcua_protocol::RuntimeControlState;
 use rcua_server::{config::load_or_init_config, start_server, AppState};
 use serde::{Deserialize, Serialize};
@@ -165,6 +166,7 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |_app, shortcut, event| {
@@ -179,6 +181,9 @@ pub fn run() {
         )
         .invoke_handler(tauri::generate_handler![
             desktop_preferences,
+            updates::check_update,
+            updates::install_update,
+            updates::open_releases,
             get_local_bootstrap,
             sync_tray_locale
         ])

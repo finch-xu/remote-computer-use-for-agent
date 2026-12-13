@@ -156,3 +156,4 @@ dialog .actions { justify-content: flex-end; }
 .request-table tr:hover { background:var(--hover); cursor:pointer; }
 .request-table button { color:var(--accent); font-family:ui-monospace,monospace; }
 @media(max-width:700px){ .request-stats { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+nav .update-dot { position: absolute; right: 7px; top: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }

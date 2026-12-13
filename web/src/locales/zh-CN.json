@@ -245,6 +245,17 @@
     "result": "状态",
     "refresh": "刷新"
   },
+  "updates": {
+    "title": "应用更新",
+    "check": "检查更新",
+    "checking": "正在检查 GitHub…",
+    "current": "已是最新版本",
+    "failed": "检查更新失败",
+    "available": "发现新版本 v{{version}}",
+    "install": "下载并安装",
+    "installing": "正在更新…",
+    "confirm": "安装 rcua v{{version}}？应用将关闭并中断当前连接，请先保存工作。"
+  },
   "prefs": {
     "desktop": "启动与托盘",
     "autostart": "开机自启动（登录后）",

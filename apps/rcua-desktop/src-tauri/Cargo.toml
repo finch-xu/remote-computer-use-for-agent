@@ -25,3 +25,7 @@ tracing-subscriber.workspace = true
 
 tauri-plugin-autostart = "2"
 tauri-plugin-single-instance = "2"
+open = "5"
+reqwest.workspace = true
+semver = "1"
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }

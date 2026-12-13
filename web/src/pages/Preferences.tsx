@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { useState } from 'react';
 import { ErrorText, Switch } from '../components/ui';
+import type { useAppUpdate } from '../hooks/useAppUpdate';
 import type { RcuaApi } from '../api';
 import type { RequestPage } from '../types';
 import { ClearLogs } from './Requests';
@@ -22,9 +23,11 @@ export function previewPrefs() {
   };
 }
 
-export default function Preferences({ api, refresh }: { api: RcuaApi; refresh: () => void }) {
+export default function Preferences({ api, refresh, updates }: { api: RcuaApi; refresh: () => void; updates: ReturnType<typeof useAppUpdate> }) {
   const { t } = useTranslation();
   const client = useQueryClient();
+  const { check, install, releases } = updates;
+  const available = check.data;
   const [preview, setPreview] = useState(previewPrefs);
   const desktop = useQuery({
     queryKey: ['desktop'],
@@ -66,6 +69,34 @@ export default function Preferences({ api, refresh }: { api: RcuaApi; refresh: (
               ))}
           </fieldset>
           <p className="line muted">{t('prefs.safety')}</p>
+        </section>
+      )}
+      {api.isDesktop && (
+        <section className="panel">
+          <h2 className="panel-head">{t('updates.title')}</h2>
+          <div className="line row">
+            <span role="status">
+              {install.isPending ? t('updates.installing')
+                : check.isFetching ? t('updates.checking')
+                : check.isError ? t('updates.failed')
+                : available ? t('updates.available', { version: available.version })
+                : t('updates.current')}
+            </span>
+            <div className="actions">
+              <button className="btn ghost" onClick={() => releases.mutate()}>GitHub Releases ↗</button>
+              <button className="btn" disabled={check.isFetching || install.isPending}
+                onClick={() => { install.reset(); releases.reset(); void check.refetch(); }}>
+                {t('updates.check')}
+              </button>
+              {available?.installable && !check.isError && (
+                <button className="btn primary" disabled={check.isFetching || install.isPending}
+                  onClick={() => install.mutate(available.version)}>
+                  {t('updates.install')}
+                </button>
+              )}
+            </div>
+          </div>
+          <ErrorText error={install.error || releases.error || check.error} />
         </section>
       )}
       <section className="panel">

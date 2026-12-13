@@ -32,6 +32,7 @@ jobs:
   release-windows-x64:
     name: Build & Release Windows x64
     runs-on: windows-latest
+    environment: prod
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,15 +60,16 @@ jobs:
       - name: Resolve release tag
         id: meta
         shell: pwsh
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
-          $tag = "${{ inputs.tag }}".Trim()
-          if ([string]::IsNullOrWhiteSpace($tag)) {
-            $cargoToml = Get-Content -Raw Cargo.toml
-            if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
-              $tag = "v$($Matches[1])"
-            } else {
-              $tag = "v0.1.0"
-            }
+          $version = (Get-Content -Raw apps/rcua-desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $cargo = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $desktop = $cargo.packages | Where-Object name -eq 'rcua-desktop'
+          if ($version -ne $desktop.version) { throw "Tauri and Cargo versions must match" }
+          $tag = "v$version"
+          if ($env:REQUESTED_TAG.Trim() -and $env:REQUESTED_TAG.Trim() -cne $tag) {
+            throw "Expected $tag for this build. Update the app version before releasing."
           }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Resolved release tag: $tag"
@@ -82,11 +84,12 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DRIVER_VERSION: ${{ inputs.cua_driver_version }}
         run: |
           $ErrorActionPreference = "Stop"
           $ProgressPreference = "SilentlyContinue"
 
-          $pinned = "${{ inputs.cua_driver_version }}".Trim().TrimStart("v")
+          $pinned = $env:DRIVER_VERSION.Trim().TrimStart("v")
           $version = $pinned
           $tag = ""
 
@@ -167,14 +170,32 @@ jobs:
       - name: Build Windows x64 Tauri 2 Desktop installers (MSI + NSIS)
         shell: pwsh
         working-directory: apps/rcua-desktop/src-tauri
+        env:
+          UPDATER_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          if ($env:UPDATER_PUBLIC_KEY -or $env:TAURI_SIGNING_PRIVATE_KEY) {
+            if (!$env:UPDATER_PUBLIC_KEY -or !$env:TAURI_SIGNING_PRIVATE_KEY) {
+              throw "Both updater signing keys must be configured"
+            }
+            $config = Get-Content -Raw tauri.cua-sidecar.conf.json | ConvertFrom-Json -AsHashtable
+            $config.bundle.createUpdaterArtifacts = $true
+            $config.plugins = @{ updater = @{ pubkey = $env:UPDATER_PUBLIC_KEY.Trim() } }
+            $config | ConvertTo-Json -Depth 10 | Set-Content tauri.cua-sidecar.conf.json
+          } else {
+            Write-Warning "No updater keys configured. Publishing manual installers only."
+          }
           npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --bundles msi,nsis --config tauri.cua-sidecar.conf.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path "../../../target/x86_64-pc-windows-msvc/release/cua-driver.exe")) {
             throw "Expected bundled sidecar target/x86_64-pc-windows-msvc/release/cua-driver.exe is missing!"
           }
 
       - name: Collect Windows x64 release artifacts
         shell: pwsh
+        env:
+          UPDATER_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
@@ -196,6 +217,11 @@ jobs:
           }
           Get-ChildItem -Path "$bundleRoot/msi" -Filter "*.msi" -ErrorAction SilentlyContinue | ForEach-Object {
             Copy-Item $_.FullName "release-assets/$($_.Name)"
+          }
+
+          if ($env:UPDATER_PUBLIC_KEY) {
+            node .github/scripts/update-manifest.mjs $bundleRoot $tag
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
           # Generate SHA256 checksums

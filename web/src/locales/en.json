@@ -245,6 +245,17 @@
     "result": "Status",
     "refresh": "Refresh"
   },
+  "updates": {
+    "title": "App updates",
+    "check": "Check for updates",
+    "checking": "Checking GitHub…",
+    "current": "You’re up to date",
+    "failed": "Couldn’t check for updates",
+    "available": "v{{version}} available",
+    "install": "Download and install",
+    "installing": "Updating…",
+    "confirm": "Install rcua v{{version}}? The app will close and interrupt active connections. Save your work before continuing."
+  },
   "prefs": {
     "desktop": "Startup & tray",
     "autostart": "Launch at login",

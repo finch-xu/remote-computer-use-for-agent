@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Settings, ScrollText, AppWindow, ChevronDown, CodeXml, Languages, LayoutDashboard, LogOut, Monitor, Moon, Network, OctagonAlert, PanelLeft, Pause, Play, Radio, ShieldCheck, Sun, TriangleAlert } from 'lucide-react';
 import { bootstrapConnection, clearWebToken, type ConnectionContext, RcuaApi, saveWebToken, syncNativeTrayLocale } from './api';
 import { LANGUAGE_STORAGE_KEY, normalizeLanguage } from './i18n';
+import { useAppUpdate } from './hooks/useAppUpdate';
 import { useTheme, type Appearance } from './hooks/useTheme';
 import { ErrorText } from './components/ui';
 import Dashboard from './pages/Dashboard';
@@ -52,6 +53,7 @@ export default function App() {
     return ()=>{handlers.forEach(handler=>handler.then(stop=>stop()))};
   },[connection,client]);
   const api = useMemo(() => connection && new RcuaApi(connection), [connection]);
+  const updates = useAppUpdate(!!api?.isDesktop);
   const node = useQuery({
     queryKey: ['node-info', api?.token], queryFn: () => api!.getNodeInfo(),
     enabled: !!api?.token, retry: false, refetchInterval: 4000,
@@ -144,10 +146,12 @@ export default function App() {
       <nav>{(Object.keys(navigation) as Tab[]).map(name => {
         const Icon = navigation[name];
         const label = t(`nav.${name}`);
+        const available = name === 'settings' && updates.check.data;
+        const title = available ? label + ' · ' + t('updates.available', { version: available.version }) : label;
         return <div key={name}>
           {(name === 'dashboard' || name === 'policy') && <h3>{t(name === 'dashboard' ? 'app.workspace' : 'app.manage')}</h3>}
-          <button aria-label={label} title={label} aria-current={tab === name ? 'page' : undefined} onClick={() => { setTab(name); setDriverFocus(false); }}>
-            <Icon /><span>{label}</span>
+          <button aria-label={title} title={title} aria-current={tab === name ? 'page' : undefined} onClick={() => { setTab(name); setDriverFocus(false); }}>
+            <Icon /><span>{label}</span>{available && <i className="update-dot" />}
           </button>
         </div>;
       })}</nav>
@@ -178,7 +182,7 @@ export default function App() {
           {tab === 'dashboard' && <Dashboard info={info} api={api} configure={() => { setDriverFocus(true); setTab('policy'); }} />}
           {tab === 'monitor' && <MonitorPage api={api} openLogs={()=>setTab('logs')} />}
           {tab === 'logs' && <Requests api={api} />}
-          {tab === 'settings' && <Preferences api={api} refresh={()=>refreshTray(n=>n+1)} />}
+          {tab === 'settings' && <Preferences updates={updates} api={api} refresh={()=>refreshTray(n=>n+1)} />}
           {tab === 'peers' && <Peers api={api} />}
           {tab === 'policy' && (config.data ? <Policy api={api} config={config.data} onTokenRotated={authenticate} driverFocus={driverFocus} /> : config.error ? <ErrorText error={config.error} /> : loading)}
           {tab === 'sandbox' && <QuickTest api={api} info={info} />}
