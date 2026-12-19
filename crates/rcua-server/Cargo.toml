@@ -19,6 +19,7 @@ rcua-policy.workspace = true
 rcua-process.workspace = true
 rcua-protocol.workspace = true
 rcua-sync.workspace = true
+rcua-web.workspace = true
 reqwest.workspace = true
 rust-embed.workspace = true
 serde.workspace = true

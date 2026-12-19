@@ -9,6 +9,4 @@ chrono.workspace = true
 dirs.workspace = true
 rand.workspace = true
 serde.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true

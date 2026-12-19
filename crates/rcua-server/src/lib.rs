@@ -17,7 +17,7 @@ use mdns::LanDiscovery;
 use parking_lot::{Mutex, RwLock};
 use rcua_gui::GuiEngine;
 use rcua_platform::{
-    check_permissions, detect_displays, detect_lan_addresses, detect_script_runtimes,
+    check_permissions_full, detect_displays, detect_lan_addresses, detect_script_runtimes,
     detect_toolchains, run_cua_doctor, supports_permission_grant, trigger_permission_grant,
     KeepAwakeGuard,
 };
@@ -28,7 +28,9 @@ use rcua_protocol::{
     FsEntry, GuiActAndObserveRequest, GuiObserveRequest, GuiWaitRequest, MonitorWsMessage,
     NodeConfig, NodeInfo, PeerConfig, ProcessExecRequest, ProcessStartRequest, RuntimeControlState,
     ScriptRunRequest, ScriptRunResult, SyncApplyRequest, SyncPlanRequest, ToolchainInfo,
+    WebActAndObserveRequest, WebCloseRequest, WebInspectRequest, WebObserveRequest, WebOpenRequest,
 };
+use rcua_web::WebEngine;
 use rust_embed::Embed;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -60,6 +62,7 @@ pub struct AppState {
     pub policy: Arc<PolicyEngine>,
     pub processes: ProcessManager,
     pub gui: GuiEngine,
+    pub web: WebEngine,
     pub discovery: LanDiscovery,
     pub events_tx: broadcast::Sender<MonitorWsMessage>,
     keep_awake: Arc<RwLock<Option<KeepAwakeGuard>>>,
@@ -76,6 +79,12 @@ impl AppState {
             cfg.cua_driver_path.as_deref(),
         );
         gui.configure(cfg.performance);
+        let web = WebEngine::new(
+            Arc::clone(&policy),
+            processes.clone(),
+            cfg.agent_browser_path.as_deref(),
+        );
+        web.configure(cfg.performance);
         let discovery = LanDiscovery::start(&cfg.node_name, cfg.listen_port);
         let (events_tx, _) = broadcast::channel(128);
         let keep_awake = if cfg.keep_awake_on_session {
@@ -95,6 +104,7 @@ impl AppState {
             policy,
             processes,
             gui,
+            web,
             discovery,
             events_tx,
             keep_awake: Arc::new(RwLock::new(keep_awake)),
@@ -161,6 +171,9 @@ impl AppState {
         if self.gui.driver_name().contains("not found") {
             self.gui.reload(cfg.cua_driver_path.as_deref());
         }
+        if self.web.driver_name().contains("not found") {
+            self.web.reload(cfg.agent_browser_path.as_deref());
+        }
         let (toolchains, script_runtimes) = self.get_cached_host_probes();
         NodeInfo {
             node_name: cfg.node_name,
@@ -171,11 +184,15 @@ impl AppState {
             listen_port: cfg.listen_port,
             control_state: self.policy.control_state(),
             active_gui_driver: self.gui.driver_name(),
+            active_web_driver: self.web.driver_name(),
             displays: detect_displays(),
             toolchains,
             script_runtimes,
             allowed_roots: cfg.policy.allowed_roots,
-            permissions: check_permissions(cfg.cua_driver_path.as_deref()),
+            permissions: check_permissions_full(
+                cfg.cua_driver_path.as_deref(),
+                cfg.agent_browser_path.as_deref(),
+            ),
         }
     }
 
@@ -199,9 +216,13 @@ impl AppState {
         };
         config::save_config(&next, &self.config_path)?;
         self.gui.configure(next.performance);
+        self.web.configure(next.performance);
         self.policy.update_policy(next.policy.clone());
         if current.cua_driver_path != next.cua_driver_path {
             self.gui.reload(next.cua_driver_path.as_deref());
+        }
+        if current.agent_browser_path != next.agent_browser_path {
+            self.web.reload(next.agent_browser_path.as_deref());
         }
         {
             let mut ka = self.keep_awake.write();
@@ -222,6 +243,12 @@ impl AppState {
             self.gui.clear_preview();
         }
         let killed = if state == RuntimeControlState::Killed {
+            let web = self.web.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    web.kill_all().await;
+                });
+            }
             self.processes.kill_all()
         } else {
             0
@@ -265,6 +292,10 @@ impl AppState {
                 max_width: None,
                 image: req.image,
                 since: None,
+                a11y_query: None,
+                a11y_max_elements: None,
+                a11y_max_depth: None,
+                a11y_tree_format: None,
             })
             .await
             .ok();
@@ -370,6 +401,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/gui/observe", post(api_gui_observe))
         .route("/api/gui/act", post(api_gui_act))
         .route("/api/gui/wait", post(api_gui_wait))
+        .route("/api/web/open", post(api_web_open))
+        .route("/api/web/observe", post(api_web_observe))
+        .route("/api/web/act", post(api_web_act))
+        .route("/api/web/inspect", post(api_web_inspect))
+        .route("/api/web/close", post(api_web_close))
         .route("/api/debug/crash/{id}", get(api_crash_summary))
         .route("/ws/monitor", get(ws_monitor))
         .layer(middleware::from_fn_with_state(
@@ -456,6 +492,7 @@ async fn auth_middleware(
         if !matches!(route, "/mcp" | "/api/node/info" | "/api/scripts/run")
             && ![
                 "/api/gui/",
+                "/api/web/",
                 "/api/apps/",
                 "/api/processes/",
                 "/api/sync/",
@@ -528,13 +565,21 @@ async fn api_rotate_token(
 }
 
 async fn api_permissions(State(state): State<AppState>) -> Json<Value> {
-    let cua_path = state.config.read().cua_driver_path.clone();
+    let (cua_path, ab_path) = {
+        let cfg = state.config.read();
+        (cfg.cua_driver_path.clone(), cfg.agent_browser_path.clone())
+    };
     if state.gui.driver_name().contains("not found") {
         state.gui.reload(cua_path.as_deref());
     }
-    let report = tokio::task::spawn_blocking(move || check_permissions(cua_path.as_deref()))
-        .await
-        .unwrap_or_else(|_| check_permissions(None));
+    if state.web.driver_name().contains("not found") {
+        state.web.reload(ab_path.as_deref());
+    }
+    let report = tokio::task::spawn_blocking(move || {
+        check_permissions_full(cua_path.as_deref(), ab_path.as_deref())
+    })
+    .await
+    .unwrap_or_else(|_| check_permissions_full(None, None));
     Json(json!(report))
 }
 
@@ -873,6 +918,79 @@ async fn api_gui_wait(
         logs::target(w)
     }
     Ok(Json(json!(res)))
+}
+
+async fn api_web_open(
+    State(state): State<AppState>,
+    Json(req): Json<WebOpenRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let res = state
+        .web
+        .open(req)
+        .await
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    logs::update(|e| e.target = format!("web:{}", res.session));
+    if let Some(data) = &res.screenshot_b64 {
+        logs::image(data);
+    }
+    Ok(Json(json!(res)))
+}
+
+async fn api_web_observe(
+    State(state): State<AppState>,
+    Json(req): Json<WebObserveRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let res = state
+        .web
+        .observe(req)
+        .await
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    logs::update(|e| e.target = format!("web:{}", res.session));
+    if let Some(data) = &res.screenshot_b64 {
+        logs::image(data);
+    }
+    Ok(Json(json!(res)))
+}
+
+async fn api_web_act(
+    State(state): State<AppState>,
+    Json(req): Json<WebActAndObserveRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    logs::web_actions(&req);
+    let res = state
+        .web
+        .act_and_observe(req)
+        .await
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    logs::update(|e| e.target = format!("web:{}", res.session));
+    if let Some(data) = &res.screenshot_b64 {
+        logs::image(data);
+    }
+    Ok(Json(json!(res)))
+}
+
+async fn api_web_inspect(
+    State(state): State<AppState>,
+    Json(req): Json<WebInspectRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let res = state
+        .web
+        .inspect(req)
+        .await
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    Ok(Json(res))
+}
+
+async fn api_web_close(
+    State(state): State<AppState>,
+    Json(req): Json<WebCloseRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let res = state
+        .web
+        .close(req)
+        .await
+        .map_err(|e| (StatusCode::FORBIDDEN, e.to_string()))?;
+    Ok(Json(res))
 }
 
 async fn api_crash_summary(

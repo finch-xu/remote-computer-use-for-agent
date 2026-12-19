@@ -19,6 +19,12 @@ export interface ScriptPolicy {
   max_timeout_secs: number;
 }
 
+export interface WebPolicy {
+  enabled: boolean;
+  allow_headed: boolean;
+  allowed_origins: string[];
+}
+
 export interface PolicyConfig {
   allowed_roots: AllowedRoot[];
   command_mode: CommandPolicyMode;
@@ -27,6 +33,7 @@ export interface PolicyConfig {
   env_passthrough: string[];
   script_policy: ScriptPolicy;
   gui_scope: GuiScopeMode;
+  web_policy?: WebPolicy;
 }
 
 export interface PeerConfig {
@@ -63,6 +70,7 @@ export interface NodeConfig {
   language: string;
   gui_driver_mode: GuiDriverMode;
   cua_driver_path?: string | null;
+  agent_browser_path?: string | null;
   keep_awake_on_session: boolean;
   minimize_to_tray: boolean;
   policy: PolicyConfig;
@@ -98,6 +106,10 @@ export interface PermissionReport {
   screen_locked: boolean;
   cua_driver_available: boolean;
   cua_driver_version?: string | null;
+  agent_browser_available?: boolean;
+  agent_browser_version?: string | null;
+  web_browser_available?: boolean;
+  web_browser_name?: string | null;
   items: PermissionItem[];
 }
 
@@ -110,6 +122,7 @@ export interface NodeInfo {
   listen_port: number;
   control_state: RuntimeControlState;
   active_gui_driver: string;
+  active_web_driver?: string;
   displays: DisplayInfo[];
   toolchains: ToolchainInfo[];
   script_runtimes: ToolchainInfo[];

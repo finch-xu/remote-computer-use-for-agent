@@ -12,7 +12,8 @@ use rcua_process::ProcessManager;
 use rcua_protocol::Performance;
 use rcua_protocol::{
     GuiActAndObserveRequest, GuiActAndObserveResult, GuiAction, GuiObserveRequest,
-    GuiObserveResult, GuiWaitCondition, GuiWaitRequest, GuiWaitResult, WindowBounds, WindowInfo,
+    GuiObserveResult, GuiWaitCondition, GuiWaitRequest, GuiWaitResult, ImageInfo, ImageOptions,
+    WindowBounds, WindowInfo,
 };
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -29,11 +30,36 @@ use tokio::sync::Mutex as AsyncMutex;
 const FLIGHT_RECORDER_MAX_FRAMES: usize = 6;
 const CUA_SESSION_NAME: &str = "rcua";
 const CUA_MCP_CALL_TIMEOUT: Duration = Duration::from_secs(30);
-const A11Y_TREE_MAX_BYTES: usize = 12_000;
+const A11Y_TREE_MAX_BYTES: usize = 32_000;
+
+/// Reusable image encoding helper backed by `rcua-gui`'s `ImageOptions` / `Performance` plan.
+/// Used by `rcua-web` so web screenshots honor the exact same JPEG budget and crop rules.
+pub fn encode_image_with_plan(
+    perf: Performance,
+    opts: ImageOptions,
+    raw_bytes: &[u8],
+) -> Result<(String, String, ImageInfo)> {
+    let img = image::load_from_memory(raw_bytes)
+        .map_err(|e| anyhow!("failed decoding screenshot image: {e}"))?
+        .to_rgba8();
+    let plan = Plan::new(perf, opts, None)?;
+    plan.encode(img, false)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct A11yObserveOptions {
+    pub query: Option<String>,
+    pub max_elements: Option<u32>,
+    pub max_depth: Option<u32>,
+    pub tree_format: Option<String>,
+}
 
 pub struct RawObservation {
     pub image: Option<RgbaImage>,
     pub a11y_tree: Option<String>,
+    pub a11y_snapshot_id: Option<String>,
+    pub a11y_truncated: Option<bool>,
+    pub a11y_elements: Option<Value>,
     pub window: Option<WindowInfo>,
 }
 
@@ -48,6 +74,17 @@ pub trait GuiDriver: Send + Sync {
         include_a11y: bool,
         max_dimension: u32,
     ) -> Result<RawObservation>;
+    async fn observe_raw_with_options(
+        &self,
+        window: Option<&WindowInfo>,
+        include_screenshot: bool,
+        include_a11y: bool,
+        max_dimension: u32,
+        _a11y_opts: &A11yObserveOptions,
+    ) -> Result<RawObservation> {
+        self.observe_raw(window, include_screenshot, include_a11y, max_dimension)
+            .await
+    }
     async fn capture_rgba(
         &self,
         window: Option<&WindowInfo>,
@@ -307,33 +344,43 @@ impl CuaMcpClient {
         }
     }
 
+    async fn ensure_initialized<'a>(
+        &'a self,
+        guard: &'a mut Option<CuaMcpSession>,
+    ) -> Result<&'a mut CuaMcpSession> {
+        if guard.is_none() {
+            let spawned = tokio::time::timeout(
+                CUA_MCP_CALL_TIMEOUT,
+                CuaMcpSession::spawn_and_initialize(&self.binary, &self.next_id),
+            )
+            .await
+            .map_err(|_| anyhow!("timed out starting cua-driver mcp sidecar"))??;
+            *guard = Some(spawned);
+        }
+        Ok(guard.as_mut().expect("session initialized"))
+    }
+
+    async fn tool_supports(&self, tool: &str, prop: &str) -> Result<bool> {
+        let mut guard = self.session.lock().await;
+        let session = self.ensure_initialized(&mut guard).await?;
+        Ok(schema_has_property(&session.tools, tool, prop))
+    }
+
     async fn call_tool(&self, tool: &str, arguments: Value) -> Result<Value> {
         let mut guard = self.session.lock().await;
 
         for attempt in 0..2 {
-            if guard.is_none() {
-                let spawned = tokio::time::timeout(
-                    CUA_MCP_CALL_TIMEOUT,
-                    CuaMcpSession::spawn_and_initialize(&self.binary, &self.next_id),
-                )
-                .await
-                .map_err(|_| anyhow!("timed out starting cua-driver mcp sidecar"))??;
-                *guard = Some(spawned);
-            }
+            let tools_snapshot = {
+                let session = self.ensure_initialized(&mut guard).await?;
+                session.tools.clone()
+            };
 
             let mut arguments = arguments.clone();
             if self.preview && arguments.get("session").is_some() {
                 arguments["session"] = json!("rcua-preview");
             }
             if matches!(tool, "get_window_state" | "get_desktop_state") {
-                let schema = guard
-                    .as_ref()
-                    .unwrap()
-                    .tools
-                    .as_array()
-                    .and_then(|list| list.iter().find(|v| v["name"] == tool))
-                    .and_then(|v| v.pointer("/inputSchema/properties"));
-                let supports = |key: &str| schema.is_some_and(|s| s.get(key).is_some());
+                let supports = |key: &str| schema_has_property(&tools_snapshot, tool, key);
                 if !supports("include_screenshot") {
                     arguments
                         .as_object_mut()
@@ -346,6 +393,13 @@ impl CuaMcpClient {
                 {
                     if let Ok(value) = imaging::SINCE.try_with(Clone::clone) {
                         arguments["since"] = json!(value);
+                    }
+                }
+                if tool == "get_window_state" {
+                    for optional_key in ["query", "max_elements", "max_depth", "tree_format"] {
+                        if !supports(optional_key) {
+                            arguments.as_object_mut().unwrap().remove(optional_key);
+                        }
                     }
                 }
                 if !(supports("screenshot_format") && supports("screenshot_quality")) {
@@ -467,11 +521,15 @@ impl CuaDriverAdapter {
         include_screenshot: bool,
         include_a11y: bool,
         max_dimension: u32,
+        a11y_opts: &A11yObserveOptions,
     ) -> Result<RawObservation> {
         if !include_screenshot && !include_a11y {
             return Ok(RawObservation {
                 image: None,
                 a11y_tree: None,
+                a11y_snapshot_id: None,
+                a11y_truncated: None,
+                a11y_elements: None,
                 window: window.cloned(),
             });
         }
@@ -482,12 +540,42 @@ impl CuaDriverAdapter {
                 "pid": win.pid,
                 "window_id": wid,
                 "include_accessibility_tree": include_a11y,
-                "include_screenshot":include_screenshot,
+                "include_screenshot": include_screenshot,
             });
             args["max_image_dimension"] = json!(max_dimension);
+            if include_a11y {
+                if let Some(q) = a11y_opts.query.as_deref().filter(|s| !s.trim().is_empty()) {
+                    args["query"] = json!(q);
+                }
+                if let Some(n) = a11y_opts.max_elements.filter(|&n| n > 0) {
+                    args["max_elements"] = json!(n);
+                }
+                if let Some(d) = a11y_opts.max_depth.filter(|&d| d > 0) {
+                    args["max_depth"] = json!(d);
+                }
+                if let Some(fmt) = a11y_opts.tree_format.as_deref().filter(|s| !s.trim().is_empty()) {
+                    args["tree_format"] = json!(fmt);
+                }
+            }
             let result = self.client.call_tool("get_window_state", args).await?;
             let image = if include_screenshot {
                 extract_image_rgba(&result)?
+            } else {
+                None
+            };
+            let structured = result.get("structuredContent");
+            let a11y_snapshot_id = structured
+                .and_then(|s| s.get("snapshot_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let a11y_truncated = structured
+                .and_then(|s| s.get("truncated"))
+                .and_then(Value::as_bool);
+            let a11y_elements = if include_a11y {
+                structured
+                    .and_then(|s| s.get("elements"))
+                    .filter(|v| !v.is_null())
+                    .cloned()
             } else {
                 None
             };
@@ -499,6 +587,9 @@ impl CuaDriverAdapter {
             return Ok(RawObservation {
                 image,
                 a11y_tree,
+                a11y_snapshot_id,
+                a11y_truncated,
+                a11y_elements,
                 window: Some(win.clone()),
             });
         }
@@ -517,8 +608,24 @@ impl CuaDriverAdapter {
         Ok(RawObservation {
             image,
             a11y_tree: None,
+            a11y_snapshot_id: None,
+            a11y_truncated: None,
+            a11y_elements: None,
             window: None,
         })
+    }
+
+    /// Populate target/scope/delivery_mode according to whether the running `cua-driver`
+    /// advertises `v0.76+` structured `target` (`#[serde(deny_unknown_fields)]`) or legacy flat fields.
+    async fn attach_action_target(
+        &self,
+        tool: &str,
+        args: &mut serde_json::Map<String, Value>,
+        window: Option<&WindowInfo>,
+    ) -> Result<()> {
+        let supports_target = self.client.tool_supports(tool, "target").await?;
+        let supports_delivery = self.client.tool_supports(tool, "delivery_mode").await?;
+        apply_action_target(args, window, supports_target, supports_delivery)
     }
 }
 
@@ -624,7 +731,25 @@ impl GuiDriver for CuaDriverAdapter {
         include_a11y: bool,
         max_dimension: u32,
     ) -> Result<RawObservation> {
-        self.call_observe_raw(window, include_screenshot, include_a11y, max_dimension)
+        self.call_observe_raw(
+            window,
+            include_screenshot,
+            include_a11y,
+            max_dimension,
+            &A11yObserveOptions::default(),
+        )
+        .await
+    }
+
+    async fn observe_raw_with_options(
+        &self,
+        window: Option<&WindowInfo>,
+        include_screenshot: bool,
+        include_a11y: bool,
+        max_dimension: u32,
+        a11y_opts: &A11yObserveOptions,
+    ) -> Result<RawObservation> {
+        self.call_observe_raw(window, include_screenshot, include_a11y, max_dimension, a11y_opts)
             .await
     }
 
@@ -634,7 +759,13 @@ impl GuiDriver for CuaDriverAdapter {
         max_dimension: u32,
     ) -> Result<(RgbaImage, Option<WindowInfo>)> {
         let obs = self
-            .call_observe_raw(window, true, false, max_dimension)
+            .call_observe_raw(
+                window,
+                true,
+                false,
+                max_dimension,
+                &A11yObserveOptions::default(),
+            )
             .await?;
         let img = obs
             .image
@@ -680,7 +811,9 @@ impl GuiDriver for CuaDriverAdapter {
         if window.is_none() {
             return Ok(None);
         }
-        let obs = self.call_observe_raw(window, false, true, 0).await?;
+        let obs = self
+            .call_observe_raw(window, false, true, 0, &A11yObserveOptions::default())
+            .await?;
         Ok(obs.a11y_tree)
     }
 
@@ -692,13 +825,74 @@ impl GuiDriver for CuaDriverAdapter {
         let _ = self.write_capability_manifest();
 
         match action {
-            GuiAction::ClickA11y { a11y_id } => {
-                let args = json!({
-                    "session": CUA_SESSION_NAME,
-                    "element_token": a11y_id,
-                    "delivery_mode": "background"
-                });
-                self.client.call_tool("click", args).await?;
+            GuiAction::ClickA11y {
+                a11y_id,
+                button,
+                double,
+            } => {
+                let mut map = serde_json::Map::new();
+                map.insert("session".into(), json!(CUA_SESSION_NAME));
+                map.insert("element_token".into(), json!(a11y_id));
+                let supports_target = self.client.tool_supports("click", "target").await?;
+                if supports_target && window.is_none() {
+                    return Err(anyhow!(
+                        "click_a11y requires a target window (app_id or window_id)"
+                    ));
+                }
+                if supports_target || window.is_some() {
+                    let supports_delivery =
+                        self.client.tool_supports("click", "delivery_mode").await?;
+                    apply_action_target(&mut map, window, supports_target, supports_delivery)?;
+                } else if self.client.tool_supports("click", "delivery_mode").await? {
+                    map.insert("delivery_mode".into(), json!("background"));
+                }
+                let btn = normalize_mouse_button(button);
+                if (btn != "left" || *double) && self.client.tool_supports("click", "button").await? {
+                    map.insert("button".into(), json!(btn));
+                }
+                if *double && self.client.tool_supports("click", "count").await? {
+                    map.insert("count".into(), json!(2));
+                }
+                self.client.call_tool("click", Value::Object(map)).await?;
+                Ok(None)
+            }
+            GuiAction::SetValueA11y { a11y_id, value } => {
+                let win = window.ok_or_else(|| {
+                    anyhow!("set_value_a11y requires a target window (app_id or window_id)")
+                })?;
+                let mut map = serde_json::Map::new();
+                map.insert("session".into(), json!(CUA_SESSION_NAME));
+                map.insert("pid".into(), json!(win.pid));
+                if self.client.tool_supports("set_value", "window_id").await? {
+                    map.insert("window_id".into(), json!(parse_window_id(&win.window_id)?));
+                }
+                map.insert("element_token".into(), json!(a11y_id));
+                map.insert("value".into(), json!(value));
+                self.client.call_tool("set_value", Value::Object(map)).await?;
+                Ok(None)
+            }
+            GuiAction::InvokeMenu { path } => {
+                if path.is_empty() {
+                    return Err(anyhow!("invoke_menu requires a non-empty menu path"));
+                }
+                let win = window.ok_or_else(|| {
+                    anyhow!("invoke_menu requires a target window (app_id or window_id)")
+                })?;
+                let mut map = serde_json::Map::new();
+                map.insert("session".into(), json!(CUA_SESSION_NAME));
+                map.insert("pid".into(), json!(win.pid));
+                map.insert("window_id".into(), json!(parse_window_id(&win.window_id)?));
+                map.insert("path".into(), json!(path));
+                if self
+                    .client
+                    .tool_supports("invoke_menu", "delivery_mode")
+                    .await?
+                {
+                    map.insert("delivery_mode".into(), json!("background"));
+                }
+                self.client
+                    .call_tool("invoke_menu", Value::Object(map))
+                    .await?;
                 Ok(None)
             }
             GuiAction::Click {
@@ -709,67 +903,75 @@ impl GuiDriver for CuaDriverAdapter {
             } => {
                 let btn = normalize_mouse_button(button);
                 if let Some(win) = window {
-                    let wid = parse_window_id(&win.window_id)?;
                     if *double && btn == "left" {
-                        let args = json!({
-                            "session": CUA_SESSION_NAME,
-                            "pid": win.pid,
-                            "window_id": wid,
-                            "x": *x,
-                            "y": *y,
-                            "delivery_mode": "background"
-                        });
-                        self.client.call_tool("double_click", args).await?;
+                        let mut map = serde_json::Map::new();
+                        map.insert("session".into(), json!(CUA_SESSION_NAME));
+                        map.insert("x".into(), json!(*x));
+                        map.insert("y".into(), json!(*y));
+                        self.attach_action_target("double_click", &mut map, Some(win))
+                            .await?;
+                        self.client
+                            .call_tool("double_click", Value::Object(map))
+                            .await?;
                     } else if btn == "right" && !*double {
-                        let args = json!({
-                            "session": CUA_SESSION_NAME,
-                            "pid": win.pid,
-                            "window_id": wid,
-                            "x": *x,
-                            "y": *y,
-                            "delivery_mode": "background"
-                        });
-                        self.client.call_tool("right_click", args).await?;
+                        let mut map = serde_json::Map::new();
+                        map.insert("session".into(), json!(CUA_SESSION_NAME));
+                        map.insert("x".into(), json!(*x));
+                        map.insert("y".into(), json!(*y));
+                        self.attach_action_target("right_click", &mut map, Some(win))
+                            .await?;
+                        self.client
+                            .call_tool("right_click", Value::Object(map))
+                            .await?;
                     } else {
-                        let args = json!({
-                            "session": CUA_SESSION_NAME,
-                            "pid": win.pid,
-                            "window_id": wid,
-                            "x": *x,
-                            "y": *y,
-                            "button": btn,
-                            "count": if *double { 2 } else { 1 },
-                            "delivery_mode": "background"
-                        });
-                        self.client.call_tool("click", args).await?;
+                        let mut map = serde_json::Map::new();
+                        map.insert("session".into(), json!(CUA_SESSION_NAME));
+                        map.insert("x".into(), json!(*x));
+                        map.insert("y".into(), json!(*y));
+                        map.insert("button".into(), json!(btn));
+                        map.insert("count".into(), json!(if *double { 2 } else { 1 }));
+                        self.attach_action_target("click", &mut map, Some(win))
+                            .await?;
+                        self.client.call_tool("click", Value::Object(map)).await?;
                     }
                     Ok(Some((win.bounds.x + *x, win.bounds.y + *y)))
                 } else {
-                    let args = json!({
-                        "session": CUA_SESSION_NAME,
-                        "scope": "desktop",
-                        "x": *x,
-                        "y": *y,
-                        "button": btn,
-                        "count": if *double { 2 } else { 1 }
-                    });
-                    self.client.call_tool("click", args).await?;
+                    let mut map = serde_json::Map::new();
+                    map.insert("session".into(), json!(CUA_SESSION_NAME));
+                    map.insert("x".into(), json!(*x));
+                    map.insert("y".into(), json!(*y));
+                    map.insert("button".into(), json!(btn));
+                    map.insert("count".into(), json!(if *double { 2 } else { 1 }));
+                    self.attach_action_target("click", &mut map, None).await?;
+                    self.client.call_tool("click", Value::Object(map)).await?;
                     Ok(Some((*x, *y)))
                 }
             }
             GuiAction::Move { x, y } => {
-                // Always move only the synthetic agent cursor overlay (scope: "window") so we never steal the real mouse.
+                // Always move the synthetic agent cursor overlay without stealing the physical mouse.
                 let (sx, sy) = match window {
                     Some(win) => (win.bounds.x + *x, win.bounds.y + *y),
                     None => (*x, *y),
                 };
-                let args = json!({
-                    "session": CUA_SESSION_NAME,
-                    "scope": "window",
-                    "x": sx,
-                    "y": sy
-                });
-                self.client.call_tool("move_cursor", args).await?;
+                let supports_target = self.client.tool_supports("move_cursor", "target").await?;
+                let mut map = serde_json::Map::new();
+                map.insert("session".into(), json!(CUA_SESSION_NAME));
+                if supports_target {
+                    let (cx, cy) = match window {
+                        Some(_) => (*x, *y),
+                        None => (sx, sy),
+                    };
+                    map.insert("x".into(), json!(cx));
+                    map.insert("y".into(), json!(cy));
+                    apply_action_target(&mut map, window, true, false)?;
+                } else {
+                    map.insert("scope".into(), json!("window"));
+                    map.insert("x".into(), json!(sx));
+                    map.insert("y".into(), json!(sy));
+                }
+                self.client
+                    .call_tool("move_cursor", Value::Object(map))
+                    .await?;
                 Ok(Some((sx, sy)))
             }
             GuiAction::Drag {
@@ -778,52 +980,50 @@ impl GuiDriver for CuaDriverAdapter {
                 to_x,
                 to_y,
             } => {
-                if let Some(win) = window {
-                    let wid = parse_window_id(&win.window_id)?;
-                    let args = json!({
-                        "session": CUA_SESSION_NAME,
-                        "pid": win.pid,
-                        "window_id": wid,
-                        "from_x": *from_x,
-                        "from_y": *from_y,
-                        "to_x": *to_x,
-                        "to_y": *to_y,
-                        "delivery_mode": "background"
-                    });
-                    self.client.call_tool("drag", args).await?;
-                    Ok(Some((win.bounds.x + *to_x, win.bounds.y + *to_y)))
-                } else {
-                    let args = json!({
-                        "session": CUA_SESSION_NAME,
-                        "scope": "desktop",
-                        "from_x": *from_x,
-                        "from_y": *from_y,
-                        "to_x": *to_x,
-                        "to_y": *to_y
-                    });
-                    self.client.call_tool("drag", args).await?;
-                    Ok(Some((*to_x, *to_y)))
+                let mut map = serde_json::Map::new();
+                map.insert("session".into(), json!(CUA_SESSION_NAME));
+                map.insert("from_x".into(), json!(*from_x));
+                map.insert("from_y".into(), json!(*from_y));
+                map.insert("to_x".into(), json!(*to_x));
+                map.insert("to_y".into(), json!(*to_y));
+                self.attach_action_target("drag", &mut map, window).await?;
+                self.client.call_tool("drag", Value::Object(map)).await?;
+                match window {
+                    Some(win) => Ok(Some((win.bounds.x + *to_x, win.bounds.y + *to_y))),
+                    None => Ok(Some((*to_x, *to_y))),
                 }
             }
-            GuiAction::TypeText { text } => {
-                if let Some(win) = window {
-                    let wid = parse_window_id(&win.window_id)?;
-                    let args = json!({
-                        "session": CUA_SESSION_NAME,
-                        "pid": win.pid,
-                        "window_id": wid,
-                        "text": text,
-                        "delivery_mode": "background"
-                    });
-                    self.client.call_tool("type_text", args).await?;
-                } else {
-                    let args = json!({
-                        "session": CUA_SESSION_NAME,
-                        "scope": "desktop",
-                        "text": text
-                    });
-                    self.client.call_tool("type_text", args).await?;
+            GuiAction::TypeText { text, a11y_id } => {
+                let mut map = serde_json::Map::new();
+                map.insert("session".into(), json!(CUA_SESSION_NAME));
+                map.insert("text".into(), json!(text));
+                if let Some(token) = a11y_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if self
+                        .client
+                        .tool_supports("type_text", "element_token")
+                        .await?
+                    {
+                        map.insert("element_token".into(), json!(token));
+                    } else {
+                        // Legacy driver fallback: click element token first to focus, then type.
+                        let mut click_map = serde_json::Map::new();
+                        click_map.insert("session".into(), json!(CUA_SESSION_NAME));
+                        click_map.insert("element_token".into(), json!(token));
+                        if window.is_some() {
+                            self.attach_action_target("click", &mut click_map, window)
+                                .await?;
+                        }
+                        self.client
+                            .call_tool("click", Value::Object(click_map))
+                            .await?;
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                    }
                 }
+                self.attach_action_target("type_text", &mut map, window)
+                    .await?;
+                self.client
+                    .call_tool("type_text", Value::Object(map))
+                    .await?;
                 Ok(None)
             }
             GuiAction::Hotkey { keys } => {
@@ -836,42 +1036,20 @@ impl GuiDriver for CuaDriverAdapter {
                     return Err(anyhow!("no valid keys in hotkey: {keys:?}"));
                 }
                 if normalized.len() == 1 {
-                    let key = &normalized[0];
-                    let args = if let Some(win) = window {
-                        let wid = parse_window_id(&win.window_id)?;
-                        json!({
-                            "session": CUA_SESSION_NAME,
-                            "pid": win.pid,
-                            "window_id": wid,
-                            "key": key,
-                            "delivery_mode": "background"
-                        })
-                    } else {
-                        json!({
-                            "session": CUA_SESSION_NAME,
-                            "scope": "desktop",
-                            "key": key
-                        })
-                    };
-                    self.client.call_tool("press_key", args).await?;
+                    let mut map = serde_json::Map::new();
+                    map.insert("session".into(), json!(CUA_SESSION_NAME));
+                    map.insert("key".into(), json!(&normalized[0]));
+                    self.attach_action_target("press_key", &mut map, window)
+                        .await?;
+                    self.client
+                        .call_tool("press_key", Value::Object(map))
+                        .await?;
                 } else {
-                    let args = if let Some(win) = window {
-                        let wid = parse_window_id(&win.window_id)?;
-                        json!({
-                            "session": CUA_SESSION_NAME,
-                            "pid": win.pid,
-                            "window_id": wid,
-                            "keys": normalized,
-                            "delivery_mode": "background"
-                        })
-                    } else {
-                        json!({
-                            "session": CUA_SESSION_NAME,
-                            "scope": "desktop",
-                            "keys": normalized
-                        })
-                    };
-                    self.client.call_tool("hotkey", args).await?;
+                    let mut map = serde_json::Map::new();
+                    map.insert("session".into(), json!(CUA_SESSION_NAME));
+                    map.insert("keys".into(), json!(normalized));
+                    self.attach_action_target("hotkey", &mut map, window).await?;
+                    self.client.call_tool("hotkey", Value::Object(map)).await?;
                 }
                 Ok(None)
             }
@@ -891,29 +1069,18 @@ impl GuiDriver for CuaDriverAdapter {
                     steps.push((dir, delta_x.unsigned_abs().clamp(1, 50)));
                 }
                 for (direction, amount) in steps {
-                    let args = if let Some(win) = window {
-                        let wid = parse_window_id(&win.window_id)?;
-                        json!({
-                            "session": CUA_SESSION_NAME,
-                            "pid": win.pid,
-                            "window_id": wid,
-                            "direction": direction,
-                            "by": "line",
-                            "amount": amount,
-                            "delivery_mode": "background"
-                        })
-                    } else {
-                        json!({
-                            "session": CUA_SESSION_NAME,
-                            "scope": "desktop",
-                            "x": *x,
-                            "y": *y,
-                            "direction": direction,
-                            "by": "line",
-                            "amount": amount
-                        })
-                    };
-                    self.client.call_tool("scroll", args).await?;
+                    let mut map = serde_json::Map::new();
+                    map.insert("session".into(), json!(CUA_SESSION_NAME));
+                    map.insert("direction".into(), json!(direction));
+                    map.insert("by".into(), json!("line"));
+                    map.insert("amount".into(), json!(amount));
+                    if window.is_none() {
+                        map.insert("x".into(), json!(*x));
+                        map.insert("y".into(), json!(*y));
+                    }
+                    self.attach_action_target("scroll", &mut map, window)
+                        .await?;
+                    self.client.call_tool("scroll", Value::Object(map)).await?;
                 }
                 let pt = match window {
                     Some(win) => (win.bounds.x + *x, win.bounds.y + *y),
@@ -1092,15 +1259,32 @@ impl GuiEngine {
                     }
                 }
                 GuiWaitCondition::TextPresent => {
-                    let needle = req.text.as_deref().unwrap_or("").to_lowercase();
-                    if let Ok(Some(tree)) = driver.accessibility_tree(win.as_ref()).await {
-                        if !needle.is_empty() && tree.to_lowercase().contains(&needle) {
-                            return Ok(GuiWaitResult {
-                                satisfied: true,
-                                elapsed_ms: started.elapsed().as_millis() as u64,
-                                detail: format!("Found text '{needle}' in accessibility tree"),
-                                window: win,
-                            });
+                    let needle = req.text.as_deref().unwrap_or("").trim();
+                    let needle_lower = needle.to_lowercase();
+                    if !needle_lower.is_empty() && win.is_some() {
+                        let a11y_opts = A11yObserveOptions {
+                            query: Some(needle.to_string()),
+                            ..Default::default()
+                        };
+                        if let Ok(obs) = driver
+                            .observe_raw_with_options(win.as_ref(), false, true, 0, &a11y_opts)
+                            .await
+                        {
+                            if let Some(tree) = obs.a11y_tree {
+                                let tree_lower = tree.to_lowercase();
+                                let zero_match = tree_lower.contains("0 of ")
+                                    && tree_lower.contains("match query");
+                                if !zero_match && tree_lower.contains(&needle_lower) {
+                                    return Ok(GuiWaitResult {
+                                        satisfied: true,
+                                        elapsed_ms: started.elapsed().as_millis() as u64,
+                                        detail: format!(
+                                            "Found text '{needle}' in accessibility tree"
+                                        ),
+                                        window: win,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -1144,11 +1328,18 @@ impl GuiEngine {
         if req.include_screenshot {
             *self.frame.write() = None;
         }
-        let read = driver.observe_raw(
+        let a11y_opts = A11yObserveOptions {
+            query: req.a11y_query.clone(),
+            max_elements: req.a11y_max_elements,
+            max_depth: req.a11y_max_depth,
+            tree_format: req.a11y_tree_format.clone(),
+        };
+        let read = driver.observe_raw_with_options(
             target_window.as_ref(),
             req.include_screenshot,
             req.include_a11y,
             plan.capture_edge(),
+            &a11y_opts,
         );
         let raw = match req.since {
             Some(since) => imaging::SINCE.scope(since, read).await?,
@@ -1173,6 +1364,9 @@ impl GuiEngine {
             screenshot_mime,
             screenshot_b64,
             a11y_tree_compact: raw.a11y_tree,
+            a11y_snapshot_id: raw.a11y_snapshot_id,
+            a11y_truncated: raw.a11y_truncated,
+            a11y_elements: raw.a11y_elements,
             logs_delta,
             panic_summary,
         })
@@ -1330,18 +1524,28 @@ impl GuiEngine {
             )
             .await?;
         let start = Instant::now();
-        let a11y_tree_compact = if req.include_a11y {
-            if final_win.is_some() {
-                driver
-                    .observe_raw(final_win.as_ref(), false, true, edge)
-                    .await
-                    .ok()
-                    .and_then(|obs| obs.a11y_tree)
-            } else {
-                None
-            }
+        let a11y_opts = A11yObserveOptions {
+            query: req.a11y_query.clone(),
+            max_elements: req.a11y_max_elements,
+            max_depth: req.a11y_max_depth,
+            tree_format: req.a11y_tree_format.clone(),
+        };
+        let a11y_obs = if req.include_a11y && final_win.is_some() {
+            driver
+                .observe_raw_with_options(final_win.as_ref(), false, true, edge, &a11y_opts)
+                .await
+                .ok()
         } else {
             None
+        };
+        let (a11y_tree_compact, a11y_snapshot_id, a11y_truncated, a11y_elements) = match a11y_obs {
+            Some(obs) => (
+                obs.a11y_tree,
+                obs.a11y_snapshot_id,
+                obs.a11y_truncated,
+                obs.a11y_elements,
+            ),
+            None => (None, None, None, None),
         };
 
         if req.include_a11y {
@@ -1363,6 +1567,9 @@ impl GuiEngine {
             screenshot_mime,
             screenshot_b64,
             a11y_tree_compact,
+            a11y_snapshot_id,
+            a11y_truncated,
+            a11y_elements,
             logs_delta,
             panic_summary,
         })
@@ -1538,6 +1745,64 @@ fn build_cua_driver(
     }
 }
 
+fn schema_has_property(tools: &Value, tool: &str, prop: &str) -> bool {
+    tools
+        .as_array()
+        .and_then(|list| list.iter().find(|v| v["name"] == tool))
+        .and_then(|v| v.pointer("/inputSchema/properties"))
+        .is_some_and(|s| s.get(prop).is_some())
+}
+
+fn apply_action_target(
+    args: &mut serde_json::Map<String, Value>,
+    window: Option<&WindowInfo>,
+    supports_target: bool,
+    supports_delivery: bool,
+) -> Result<()> {
+    if supports_target {
+        // v0.76+ contract enforces `deny_unknown_fields`: never mix flat `pid`/`window_id`/`scope` with `target`.
+        args.remove("pid");
+        args.remove("window_id");
+        args.remove("scope");
+        if let Some(win) = window {
+            let wid = parse_window_id(&win.window_id)?;
+            args.insert(
+                "target".into(),
+                json!({
+                    "kind": "window",
+                    "pid": win.pid,
+                    "window_id": wid
+                }),
+            );
+            if supports_delivery {
+                args.insert("delivery_mode".into(), json!("background"));
+            }
+        } else {
+            args.insert(
+                "target".into(),
+                json!({
+                    "kind": "desktop",
+                    "display_id": "primary"
+                }),
+            );
+            // v0.76+ explicitly rejects desktop targets with delivery_mode="background".
+            if supports_delivery {
+                args.insert("delivery_mode".into(), json!("foreground"));
+            }
+        }
+    } else if let Some(win) = window {
+        let wid = parse_window_id(&win.window_id)?;
+        args.insert("pid".into(), json!(win.pid));
+        args.insert("window_id".into(), json!(wid));
+        if supports_delivery {
+            args.insert("delivery_mode".into(), json!("background"));
+        }
+    } else {
+        args.insert("scope".into(), json!("desktop"));
+    }
+    Ok(())
+}
+
 fn parse_window_id(raw: &str) -> Result<u64> {
     raw.trim()
         .parse::<u64>()
@@ -1617,7 +1882,16 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}...[truncated]", &s[..end])
+    // Prefer cutting cleanly on a newline boundary when we're past the halfway mark.
+    if let Some(nl) = s[..end].rfind('\n') {
+        if nl >= max_bytes / 2 {
+            end = nl;
+        }
+    }
+    format!(
+        "{}\n...[truncated by rcua; pass a11y_query or a11y_max_elements to narrow]",
+        &s[..end]
+    )
 }
 
 /// Fast sampled pixel diff ratio (0.0 .. 1.0) between two RGBA screenshots.
@@ -1737,7 +2011,60 @@ mod tests {
         let text = "你好世界rcua后台模式";
         let cut = truncate_utf8(text, 5);
         assert!(cut.starts_with("你"));
-        assert!(cut.ends_with("...[truncated]"));
+        assert!(cut.contains("...[truncated"));
+    }
+
+    #[test]
+    fn action_target_adapts_between_v076_and_legacy_schemas() {
+        let win = WindowInfo {
+            window_id: "10725".into(),
+            pid: 844,
+            app_name: "demo".into(),
+            title: "Demo".into(),
+            bounds: WindowBounds {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                scale_factor: 1.0,
+            },
+            is_focused: true,
+            is_minimized: false,
+        };
+
+        // v0.76+ window action
+        let mut modern_win = serde_json::Map::new();
+        apply_action_target(&mut modern_win, Some(&win), true, true).unwrap();
+        assert_eq!(
+            modern_win.get("target"),
+            Some(&json!({"kind": "window", "pid": 844, "window_id": 10725}))
+        );
+        assert_eq!(modern_win.get("delivery_mode"), Some(&json!("background")));
+        assert!(modern_win.get("pid").is_none());
+        assert!(modern_win.get("window_id").is_none());
+
+        // v0.76+ desktop action requires foreground
+        let mut modern_desk = serde_json::Map::new();
+        apply_action_target(&mut modern_desk, None, true, true).unwrap();
+        assert_eq!(
+            modern_desk.get("target"),
+            Some(&json!({"kind": "desktop", "display_id": "primary"}))
+        );
+        assert_eq!(modern_desk.get("delivery_mode"), Some(&json!("foreground")));
+        assert!(modern_desk.get("scope").is_none());
+
+        // Legacy v0.73 window & desktop actions
+        let mut legacy_win = serde_json::Map::new();
+        apply_action_target(&mut legacy_win, Some(&win), false, true).unwrap();
+        assert_eq!(legacy_win.get("pid"), Some(&json!(844)));
+        assert_eq!(legacy_win.get("window_id"), Some(&json!(10725)));
+        assert_eq!(legacy_win.get("delivery_mode"), Some(&json!("background")));
+        assert!(legacy_win.get("target").is_none());
+
+        let mut legacy_desk = serde_json::Map::new();
+        apply_action_target(&mut legacy_desk, None, false, false).unwrap();
+        assert_eq!(legacy_desk.get("scope"), Some(&json!("desktop")));
+        assert!(legacy_desk.get("target").is_none());
     }
 
     #[test]
@@ -1778,6 +2105,164 @@ mod tests {
 
         let decoded = extract_image_rgba(&result).unwrap().unwrap();
         assert_eq!(decoded.dimensions(), (4, 3));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_cua_v076_mcp_sidecar_sends_target_query_set_value_and_invoke_menu() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if rcua_platform::find_in_path("python3").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rcua-cua-mock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("mock-cua-driver");
+        let log_path = dir.join("calls.jsonl");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":"2025-06-18","capabilities":{{}},"serverInfo":{{"name":"cua-driver","version":"0.76.8"}}}}}}
+    elif method == "tools/list":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"tools":[
+            {{"name":"get_window_state","inputSchema":{{"properties":{{"include_screenshot":{{}},"since":{{}},"query":{{}},"max_elements":{{}},"max_depth":{{}},"tree_format":{{}}}}}}}},
+            {{"name":"click","inputSchema":{{"properties":{{"target":{{}},"delivery_mode":{{}},"element_token":{{}},"button":{{}},"count":{{}}}}}}}},
+            {{"name":"type_text","inputSchema":{{"properties":{{"target":{{}},"delivery_mode":{{}},"element_token":{{}},"text":{{}}}}}}}},
+            {{"name":"set_value","inputSchema":{{"properties":{{"pid":{{}},"element_token":{{}},"value":{{}}}}}}}},
+            {{"name":"invoke_menu","inputSchema":{{"properties":{{"pid":{{}},"window_id":{{}},"path":{{}},"delivery_mode":{{}}}}}}}}
+        ]}}}}
+    elif method == "tools/call":
+        with open({log:?}, "a") as f:
+            f.write(json.dumps(msg["params"]) + "\n")
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"content":[{{"type":"text","text":"[1] Button Save"}}],"structuredContent":{{"snapshot_id":"s0000002a","truncated":False,"elements":[{{"element_token":"s0000002a:1","role":"button","label":"Save"}}]}}}}}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            log = log_path.to_string_lossy()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let policy = Arc::new(PolicyEngine::new(Default::default()));
+        let adapter = CuaDriverAdapter::new(script_path.clone(), policy);
+        let win = WindowInfo {
+            window_id: "10725".into(),
+            pid: 844,
+            app_name: "demo".into(),
+            title: "Demo".into(),
+            bounds: WindowBounds {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                scale_factor: 1.0,
+            },
+            is_focused: true,
+            is_minimized: false,
+        };
+
+        let obs = adapter
+            .observe_raw_with_options(
+                Some(&win),
+                false,
+                true,
+                0,
+                &A11yObserveOptions {
+                    query: Some("Save".into()),
+                    max_elements: Some(50),
+                    max_depth: Some(6),
+                    tree_format: Some("elements".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(obs.a11y_snapshot_id.as_deref(), Some("s0000002a"));
+        assert_eq!(obs.a11y_truncated, Some(false));
+        assert!(obs.a11y_elements.is_some());
+
+        adapter
+            .perform_action(
+                &GuiAction::ClickA11y {
+                    a11y_id: "s0000002a:1".into(),
+                    button: "left".into(),
+                    double: false,
+                },
+                Some(&win),
+            )
+            .await
+            .unwrap();
+        adapter
+            .perform_action(
+                &GuiAction::TypeText {
+                    text: "hello".into(),
+                    a11y_id: Some("s0000002a:2".into()),
+                },
+                Some(&win),
+            )
+            .await
+            .unwrap();
+        adapter
+            .perform_action(
+                &GuiAction::SetValueA11y {
+                    a11y_id: "s0000002a:3".into(),
+                    value: "world".into(),
+                },
+                Some(&win),
+            )
+            .await
+            .unwrap();
+        adapter
+            .perform_action(
+                &GuiAction::InvokeMenu {
+                    path: vec!["File".into(), "Save As...".into()],
+                },
+                Some(&win),
+            )
+            .await
+            .unwrap();
+
+        let calls: Vec<Value> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(calls[0]["name"], "get_window_state");
+        assert_eq!(calls[0]["arguments"]["query"], "Save");
+        assert_eq!(calls[0]["arguments"]["tree_format"], "elements");
+
+        assert_eq!(calls[1]["name"], "click");
+        assert_eq!(
+            calls[1]["arguments"]["target"],
+            json!({"kind": "window", "pid": 844, "window_id": 10725})
+        );
+        assert!(calls[1]["arguments"].get("pid").is_none());
+
+        assert_eq!(calls[2]["name"], "type_text");
+        assert_eq!(calls[2]["arguments"]["element_token"], "s0000002a:2");
+        assert!(calls[2]["arguments"].get("target").is_some());
+
+        assert_eq!(calls[3]["name"], "set_value");
+        assert_eq!(calls[3]["arguments"]["pid"], 844);
+        assert_eq!(calls[3]["arguments"]["value"], "world");
+        assert!(calls[3]["arguments"].get("window_id").is_none());
+        assert!(calls[3]["arguments"].get("target").is_none());
+
+        assert_eq!(calls[4]["name"], "invoke_menu");
+        assert_eq!(calls[4]["arguments"]["path"], json!(["File", "Save As..."]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

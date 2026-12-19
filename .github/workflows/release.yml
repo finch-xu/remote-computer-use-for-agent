@@ -20,7 +20,12 @@ on:
         default: false
         type: boolean
       cua_driver_version:
-        description: "Pin cua-driver-rs version (e.g. 0.73.7). Leave empty to auto-fetch latest stable."
+        description: "Pin cua-driver-rs version (e.g. 0.76.8). Leave empty to auto-fetch latest stable."
+        required: false
+        default: ""
+        type: string
+      agent_browser_version:
+        description: "Pin agent-browser version (e.g. 0.45.1). Leave empty to auto-fetch latest stable."
         required: false
         default: ""
         type: string
@@ -111,7 +116,7 @@ jobs:
           }
 
           if ([string]::IsNullOrWhiteSpace($version)) {
-            $version = "0.73.7"
+            $version = "0.76.8"
           }
           if ([string]::IsNullOrWhiteSpace($tag)) {
             $tag = "cua-driver-rs-v$version"
@@ -162,6 +167,50 @@ jobs:
           Write-Host "Staged Tauri sidecar: $sidecarTarget ($((Get-Item $sidecarTarget).Length) bytes)"
           & $sidecarTarget --version
 
+      - name: Download Apache-2.0 agent-browser.exe sidecar (Windows x64)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AB_VERSION: ${{ inputs.agent_browser_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+
+          $version = $env:AB_VERSION.Trim().TrimStart("v")
+          $tag = ""
+
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            try {
+              $headers = @{ "User-Agent" = "rcua-release-ci" }
+              if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $env:GH_TOKEN" }
+              $latest = Invoke-RestMethod -Uri "https://api.github.com/repos/vercel-labs/agent-browser/releases/latest" -Headers $headers
+              if ($latest -and $latest.tag_name) {
+                $tag = $latest.tag_name
+                $version = $tag.TrimStart("v")
+              }
+            } catch {
+              Write-Warning "Failed to query latest agent-browser release via API: $_"
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            $version = "0.45.1"
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "v$version"
+          }
+
+          Write-Host "Bundling agent-browser sidecar: $tag (version $version)"
+          $assetName = "agent-browser-win32-x64.exe"
+          $downloadUrl = "https://github.com/vercel-labs/agent-browser/releases/download/$tag/$assetName"
+          $sidecarDir = "apps/rcua-desktop/src-tauri/binaries"
+          New-Item -ItemType Directory -Force -Path $sidecarDir | Out-Null
+          $sidecarTarget = Join-Path $sidecarDir "agent-browser-x86_64-pc-windows-msvc.exe"
+          Write-Host "Downloading $downloadUrl"
+          Invoke-WebRequest -Uri $downloadUrl -OutFile $sidecarTarget
+          Write-Host "Staged Tauri sidecar: $sidecarTarget ($((Get-Item $sidecarTarget).Length) bytes)"
+          & $sidecarTarget --version
+
       - name: Build Windows x64 CLI (rcua.exe)
         shell: pwsh
         run: |
@@ -191,6 +240,9 @@ jobs:
           if (-not (Test-Path "../../../target/x86_64-pc-windows-msvc/release/cua-driver.exe")) {
             throw "Expected bundled sidecar target/x86_64-pc-windows-msvc/release/cua-driver.exe is missing!"
           }
+          if (-not (Test-Path "../../../target/x86_64-pc-windows-msvc/release/agent-browser.exe")) {
+            throw "Expected bundled sidecar target/x86_64-pc-windows-msvc/release/agent-browser.exe is missing!"
+          }
 
       - name: Collect Windows x64 release artifacts
         shell: pwsh
@@ -205,6 +257,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $cliStage | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/rcua.exe" "$cliStage/rcua.exe"
           Copy-Item "apps/rcua-desktop/src-tauri/binaries/cua-driver-x86_64-pc-windows-msvc.exe" "$cliStage/cua-driver.exe"
+          Copy-Item "apps/rcua-desktop/src-tauri/binaries/agent-browser-x86_64-pc-windows-msvc.exe" "$cliStage/agent-browser.exe"
           Copy-Item "README.md" "$cliStage/README.md"
           Copy-Item "LICENSE" "$cliStage/LICENSE"
           Compress-Archive -Path "$cliStage/*" -DestinationPath "release-assets/rcua-cli-$tag-windows-x64.zip" -Force

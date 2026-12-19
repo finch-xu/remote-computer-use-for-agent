@@ -5,7 +5,8 @@ use axum::response::IntoResponse;
 use axum::Json;
 use rcua_protocol::{
     AppLaunchRequest, GuiActAndObserveRequest, GuiObserveRequest, GuiWaitRequest,
-    ProcessExecRequest, ProcessStartRequest, ScriptRunRequest,
+    ProcessExecRequest, ProcessStartRequest, ScriptRunRequest, WebActAndObserveRequest,
+    WebCloseRequest, WebInspectRequest, WebObserveRequest, WebOpenRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -99,6 +100,11 @@ pub async fn handle_mcp_post(
                     | "gui_observe"
                     | "gui_act_and_observe"
                     | "gui_wait"
+                    | "web_open"
+                    | "web_observe"
+                    | "web_act_and_observe"
+                    | "web_inspect"
+                    | "web_close"
                     | "debug_crash_summary"
                     | "debug_cdp" => name,
                     _ => "unknown_tool",
@@ -316,7 +322,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "gui_observe",
-            "description": "Capture the current state of a target app window (or primary display): compressed screenshot (optional 100px screenshot coordinate grid for GPUI/custom canvases), compact accessibility tree, and incremental app stdout/stderr logs.",
+            "description": "Capture the current state of a target app window (or primary display): compressed screenshot (optional 100px screenshot coordinate grid for GPUI/custom canvases), compact accessibility tree (supports a11y_query, a11y_max_elements, a11y_max_depth, a11y_tree_format on cua-driver v0.76+), and incremental app stdout/stderr logs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -324,6 +330,10 @@ fn mcp_tool_definitions() -> Value {
                     "window_id": { "type": "string" },
                     "include_screenshot": { "type": "boolean", "default": true },
                     "include_a11y": { "type": "boolean", "default": true },
+                    "a11y_query": { "type": "string", "description": "Optional case-insensitive substring filter (supports `a|b`) to return only matching accessibility rows and their ancestors." },
+                    "a11y_max_elements": { "type": "integer", "minimum": 1, "description": "Optional cap on accessibility nodes walked." },
+                    "a11y_max_depth": { "type": "integer", "minimum": 1, "description": "Optional max tree depth for accessibility walk." },
+                    "a11y_tree_format": { "type": "string", "enum": ["markdown", "elements", "both"], "description": "Return compact markdown tree (default), structured elements array, or both." },
                     "coordinate_grid": { "type": "boolean", "default": false },
                     "image":image_schema(),
                     "since":{"type":"string","description":"Optional window accessibility diff against latest or a snapshot ID, when supported."},
@@ -333,7 +343,7 @@ fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "gui_act_and_observe",
-            "description": "Execute one or more GUI actions (click, click_a11y, move, drag, type_text, hotkey, scroll, wait_ms) on a target window, wait for visual settling, and return a unified telemetry bundle: visual_diff_ratio, ui_changed, new screenshot, a11y tree, incremental logs, and crash/panic status.",
+            "description": "Execute one or more GUI actions (click, click_a11y, set_value_a11y, invoke_menu, move, drag, type_text [supports optional a11y_id], hotkey, scroll, wait_ms) on a target window, wait for visual settling, and return a unified telemetry bundle: visual_diff_ratio, ui_changed, new screenshot, a11y tree (plus snapshot_id/elements when requested), incremental logs, and crash/panic status.",
             "inputSchema": {
                 "type": "object",
                 "required": ["actions"],
@@ -346,6 +356,10 @@ fn mcp_tool_definitions() -> Value {
                     "settle_timeout_ms": { "type": "integer", "default": 1200 },
                     "include_screenshot": { "type": "boolean", "default": true },
                     "include_a11y": { "type": "boolean", "default": true },
+                    "a11y_query": { "type": "string" },
+                    "a11y_max_elements": { "type": "integer", "minimum": 1 },
+                    "a11y_max_depth": { "type": "integer", "minimum": 1 },
+                    "a11y_tree_format": { "type": "string", "enum": ["markdown", "elements", "both"] },
                     "coordinate_grid": { "type": "boolean", "default": false }
                 }
             }
@@ -362,6 +376,93 @@ fn mcp_tool_definitions() -> Value {
                     "condition": { "type": "string", "enum": ["window_ready", "visual_stable", "text_present"] },
                     "text": { "type": "string", "description": "Substring to wait for when condition is text_present" },
                     "timeout_ms": { "type": "integer", "default": 5000 }
+                }
+            }
+        },
+        {
+            "name": "web_open",
+            "description": "Open a URL in an isolated browser session via agent-browser (CDP) OR attach to a managed desktop WebView (Tauri 2 WebView2 / Electron / Wails) via app_id or cdp_target. Returns initial page URL, title, compact @eN interactive snapshot, console errors, failed network requests, and optional screenshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string", "description": "Optional isolated browser session label (default: rcua-default)" },
+                    "url": { "type": "string", "description": "Target http://, https://, or workspace-jailed file:// URL" },
+                    "app_id": { "type": "string", "description": "Managed app_id launched via app_launch(enable_cdp=true) to attach to over CDP" },
+                    "cdp_target": { "type": "string", "description": "Explicit CDP port or HTTP/WS endpoint (subject to host gui_scope policy)" },
+                    "headless": { "type": "boolean", "default": true },
+                    "viewport": { "type": "array", "items": { "type": "integer", "minimum": 240 }, "minItems": 2, "maxItems": 2 },
+                    "include_snapshot": { "type": "boolean", "default": true },
+                    "include_screenshot": { "type": "boolean", "default": false },
+                    "annotate": { "type": "boolean", "default": false, "description": "Overlay @eN ref badges on the returned screenshot" },
+                    "image": image_schema()
+                }
+            }
+        },
+        {
+            "name": "web_observe",
+            "description": "Inspect the active web page via agent-browser: returns compact @eN interactive snapshot (supports delta/selector/depth), console/runtime error summary, failed HTTP 4xx/5xx requests, and optional annotated screenshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "interactive": { "type": "boolean", "default": true },
+                    "compact": { "type": "boolean", "default": false },
+                    "delta": { "type": "boolean", "default": false },
+                    "selector": { "type": "string" },
+                    "depth": { "type": "integer", "minimum": 1 },
+                    "include_screenshot": { "type": "boolean", "default": false },
+                    "annotate": { "type": "boolean", "default": false },
+                    "include_diagnostics": { "type": "boolean", "default": true },
+                    "image": image_schema()
+                }
+            }
+        },
+        {
+            "name": "web_act_and_observe",
+            "description": "Execute one or more web actions (open, click, fill, type, press, hover, select, check, scroll, wait_for, eval, cookies_set, storage_set, dialog, navigate, tab_switch) using @eN refs or CSS selectors, then return updated snapshot, console errors, failed network requests, and optional screenshot.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["actions"],
+                "properties": {
+                    "session": { "type": "string" },
+                    "actions": { "type": "array", "items": { "type": "object" } },
+                    "include_snapshot": { "type": "boolean", "default": true },
+                    "delta": { "type": "boolean", "default": false },
+                    "include_screenshot": { "type": "boolean", "default": false },
+                    "annotate": { "type": "boolean", "default": false },
+                    "include_diagnostics": { "type": "boolean", "default": true },
+                    "image": image_schema()
+                }
+            }
+        },
+        {
+            "name": "web_inspect",
+            "description": "Deep web runtime inspection via agent-browser: network_requests, network_request (full headers/body by request_id), console, errors, cookies, storage, tabs, vitals, a11y_audit, or eval.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": {
+                    "session": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["network_requests", "network_request", "console", "errors", "cookies", "storage", "tabs", "vitals", "a11y_audit", "eval"] },
+                    "request_id": { "type": "string" },
+                    "filter": { "type": "string" },
+                    "status": { "type": "string" },
+                    "method": { "type": "string" },
+                    "storage_type": { "type": "string", "enum": ["local", "session"] },
+                    "key": { "type": "string" },
+                    "script": { "type": "string" },
+                    "clear": { "type": "boolean", "default": false }
+                }
+            }
+        },
+        {
+            "name": "web_close",
+            "description": "Close a named agent-browser session (or all managed web sessions when all=true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session": { "type": "string" },
+                    "all": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -503,6 +604,9 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
                 "app_alive": res.app_alive,
                 "window": res.window,
                 "a11y_tree_compact": res.a11y_tree_compact,
+                "a11y_snapshot_id": res.a11y_snapshot_id,
+                "a11y_truncated": res.a11y_truncated,
+                "a11y_elements": res.a11y_elements,
                 "logs_delta": res.logs_delta,
                 "panic_summary": res.panic_summary,
             });
@@ -534,6 +638,9 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
                 "visual_diff_ratio": res.visual_diff_ratio,
                 "window": res.window,
                 "a11y_tree_compact": res.a11y_tree_compact,
+                "a11y_snapshot_id": res.a11y_snapshot_id,
+                "a11y_truncated": res.a11y_truncated,
+                "a11y_elements": res.a11y_elements,
                 "logs_delta": res.logs_delta,
                 "panic_summary": res.panic_summary,
             });
@@ -559,6 +666,59 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
             if let Some(w) = &res.window {
                 super::logs::target(w)
             }
+            Ok(text_result(&serde_json::to_string_pretty(&res)?))
+        }
+        "web_open" => {
+            let req: WebOpenRequest = serde_json::from_value(args)?;
+            let res = state.web.open(req).await?;
+            super::logs::update(|e| e.target = format!("web:{}", res.session));
+            Ok(web_observe_mcp_result(&res)?)
+        }
+        "web_observe" => {
+            let req: WebObserveRequest = serde_json::from_value(args)?;
+            let res = state.web.observe(req).await?;
+            super::logs::update(|e| e.target = format!("web:{}", res.session));
+            Ok(web_observe_mcp_result(&res)?)
+        }
+        "web_act_and_observe" => {
+            let req: WebActAndObserveRequest = serde_json::from_value(args)?;
+            super::logs::web_actions(&req);
+            let res = state.web.act_and_observe(req).await?;
+            super::logs::update(|e| e.target = format!("web:{}", res.session));
+            let meta = json!({
+                "driver": res.driver,
+                "session": res.session,
+                "actions_executed": res.actions_executed,
+                "last_action_output": res.last_action_output,
+                "url": res.url,
+                "title": res.title,
+                "snapshot": res.snapshot,
+                "console_errors": res.console_errors,
+                "failed_requests": res.failed_requests,
+                "image_info": res.image_info,
+            });
+            let mut content = vec![json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(&meta)?
+            })];
+            if let (Some(mime), Some(b64)) = (&res.screenshot_mime, &res.screenshot_b64) {
+                super::logs::image(b64);
+                content.push(json!({
+                    "type": "image",
+                    "data": b64,
+                    "mimeType": mime
+                }));
+            }
+            Ok(json!({ "content": content }))
+        }
+        "web_inspect" => {
+            let req: WebInspectRequest = serde_json::from_value(args)?;
+            let res = state.web.inspect(req).await?;
+            Ok(text_result(&serde_json::to_string_pretty(&res)?))
+        }
+        "web_close" => {
+            let req: WebCloseRequest = serde_json::from_value(args)?;
+            let res = state.web.close(req).await?;
             Ok(text_result(&serde_json::to_string_pretty(&res)?))
         }
         "debug_crash_summary" => {
@@ -604,7 +764,8 @@ async fn execute_tool(state: &AppState, name: &str, args: Value) -> anyhow::Resu
             let targets: Value = client.get(&url).send().await?.json().await?;
             Ok(text_result(&serde_json::to_string_pretty(&json!({
                 "cdp_endpoint": url,
-                "targets": targets
+                "targets": targets,
+                "hint": "Pass app_id or cdp_target to web_open to attach agent-browser for interactive DOM, console, and network testing."
             }))?))
         }
         other => Err(anyhow::anyhow!("Unknown MCP tool: {other}")),
@@ -615,6 +776,32 @@ fn text_result(text: &str) -> Value {
     json!({
         "content": [{ "type": "text", "text": text }]
     })
+}
+
+fn web_observe_mcp_result(res: &rcua_protocol::WebObserveResult) -> anyhow::Result<Value> {
+    let meta = json!({
+        "driver": res.driver,
+        "session": res.session,
+        "url": res.url,
+        "title": res.title,
+        "snapshot": res.snapshot,
+        "console_errors": res.console_errors,
+        "failed_requests": res.failed_requests,
+        "image_info": res.image_info,
+    });
+    let mut content = vec![json!({
+        "type": "text",
+        "text": serde_json::to_string_pretty(&meta)?
+    })];
+    if let (Some(mime), Some(b64)) = (&res.screenshot_mime, &res.screenshot_b64) {
+        super::logs::image(b64);
+        content.push(json!({
+            "type": "image",
+            "data": b64,
+            "mimeType": mime
+        }));
+    }
+    Ok(json!({ "content": content }))
 }
 
 async fn forward_tool_to_peer(
@@ -702,5 +889,53 @@ async fn forward_tool_to_peer(
             "Invalid MCP response from peer '{}'",
             peer.name
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_tool_list_exposes_all_20_tools_with_schemas() {
+        let tools = mcp_tool_definitions();
+        let arr = tools.as_array().expect("tools array");
+        assert_eq!(arr.len(), 20);
+        let names: Vec<&str> = arr
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        for required in [
+            "gui_observe",
+            "gui_act_and_observe",
+            "web_open",
+            "web_observe",
+            "web_act_and_observe",
+            "web_inspect",
+            "web_close",
+            "debug_cdp",
+        ] {
+            assert!(names.contains(&required), "missing MCP tool: {required}");
+        }
+        for tool in arr {
+            assert!(
+                tool.get("inputSchema").is_some_and(Value::is_object),
+                "tool {:?} missing inputSchema",
+                tool.get("name")
+            );
+        }
+        let gui_obs = arr
+            .iter()
+            .find(|t| t["name"] == "gui_observe")
+            .expect("gui_observe");
+        let props = gui_obs.pointer("/inputSchema/properties").unwrap();
+        for key in [
+            "a11y_query",
+            "a11y_max_elements",
+            "a11y_max_depth",
+            "a11y_tree_format",
+        ] {
+            assert!(props.get(key).is_some(), "gui_observe missing {key}");
+        }
     }
 }

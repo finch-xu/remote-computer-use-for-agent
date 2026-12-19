@@ -3877,6 +3877,7 @@ dependencies = [
  "rcua-process",
  "rcua-protocol",
  "rcua-sync",
+ "rcua-web",
  "reqwest 0.12.28",
  "rusqlite",
  "rust-embed",
@@ -3901,6 +3902,25 @@ dependencies = [
  "rcua-protocol",
  "tempfile",
  "zstd",
+]
+
+[[package]]
+name = "rcua-web"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "parking_lot",
+ "rcua-gui",
+ "rcua-platform",
+ "rcua-policy",
+ "rcua-process",
+ "rcua-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -344,11 +344,43 @@ pub fn actions(req: &GuiActAndObserveRequest) {
             .take(64)
             .map(|a| match a {
                 Click { x, y, .. } => format!("click ({x}, {y})"),
-                TypeText { text } => format!("type_text ({})", text.chars().count()),
+                ClickA11y { .. } => "click_a11y".to_string(),
+                SetValueA11y { value, .. } => format!("set_value_a11y ({})", value.chars().count()),
+                InvokeMenu { path } => format!("invoke_menu ({})", path.len()),
+                TypeText { text, .. } => format!("type_text ({})", text.chars().count()),
                 _ => serde_json::to_value(a).unwrap_or_default()["type"]
                     .as_str()
                     .unwrap_or("action")
                     .to_string(),
+            })
+            .collect()
+    })
+}
+
+pub fn web_actions(req: &rcua_protocol::WebActAndObserveRequest) {
+    use rcua_protocol::WebAction::*;
+    update(|e| {
+        e.actions = req
+            .actions
+            .iter()
+            .take(64)
+            .map(|a| match a {
+                Open { .. } => "open".to_string(),
+                Click { double, .. } => if *double { "dblclick" } else { "click" }.to_string(),
+                Fill { text, .. } => format!("fill ({})", text.chars().count()),
+                Type { text, .. } => format!("type ({})", text.chars().count()),
+                Press { .. } => "press".to_string(),
+                Hover { .. } => "hover".to_string(),
+                Select { values, .. } => format!("select ({})", values.len()),
+                Check { checked, .. } => if *checked { "check" } else { "uncheck" }.to_string(),
+                Scroll { .. } => "scroll".to_string(),
+                WaitFor { .. } => "wait_for".to_string(),
+                Eval { script } => format!("eval ({})", script.chars().count()),
+                CookiesSet { .. } => "cookies_set".to_string(),
+                StorageSet { .. } => "storage_set".to_string(),
+                Dialog { accept, .. } => if *accept { "dialog_accept" } else { "dialog_dismiss" }.to_string(),
+                Navigate { .. } => "navigate".to_string(),
+                TabSwitch { .. } => "tab_switch".to_string(),
             })
             .collect()
     })
@@ -656,7 +688,11 @@ mod tests {
     #[tokio::test]
     async fn redacts_text_and_keys() {
         let req: GuiActAndObserveRequest = serde_json::from_value(json!({
-        "actions":[{"type":"type_text","text":"隐私secret"},{"type":"hotkey","keys":["secret"]}]
+        "actions":[
+            {"type":"type_text","text":"隐私secret"},
+            {"type":"set_value_a11y","a11y_id":"s00000001:2","value":"password123"},
+            {"type":"hotkey","keys":["secret"]}
+        ]
         }))
         .unwrap();
         REQUEST
@@ -664,7 +700,35 @@ mod tests {
                 std::cell::RefCell::new(new_entry("MCP", String::new(), "gui_act".into())),
                 async {
                     actions(&req);
-                    REQUEST.with(|r| assert_eq!(r.borrow().actions, ["type_text (8)", "hotkey"]));
+                    REQUEST.with(|r| {
+                        assert_eq!(
+                            r.borrow().actions,
+                            ["type_text (8)", "set_value_a11y (11)", "hotkey"]
+                        )
+                    });
+                },
+            )
+            .await;
+
+        let web_req: rcua_protocol::WebActAndObserveRequest = serde_json::from_value(json!({
+            "actions": [
+                {"type": "fill", "selector": "@e1", "text": "my-secret"},
+                {"type": "cookies_set", "name": "sid", "value": "topsecret"},
+                {"type": "eval", "script": "document.cookie"}
+            ]
+        }))
+        .unwrap();
+        REQUEST
+            .scope(
+                std::cell::RefCell::new(new_entry("MCP", String::new(), "web_act".into())),
+                async {
+                    web_actions(&web_req);
+                    REQUEST.with(|r| {
+                        assert_eq!(
+                            r.borrow().actions,
+                            ["fill (9)", "cookies_set", "eval (15)"]
+                        )
+                    });
                 },
             )
             .await;

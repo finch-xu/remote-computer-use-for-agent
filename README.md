@@ -16,9 +16,12 @@ Run it on any LAN desktop computer (**macOS / Windows / Linux Desktop**) to let 
   - **Window Interaction Scope Lock**: `ManagedAppOnly` vs `FullDesktop`.
   - **Instant Pause & Emergency Kill Switch** (Web UI, Tray menu, and global hotkey `Ctrl+Alt+Shift+Esc`).
 - **Pure `cua-driver` Background GUI Engine (Non-Intrusive, Zero Mouse-Stealing)**:
-  - Runs exclusively through [`trycua/cua`](https://github.com/trycua/cua)'s MIT-licensed `cua-driver` via a persistent stdio MCP sidecar (`cua-driver mcp`).
-  - Delivers clicks, typing, hotkeys, drags, scrolling, screenshots, and OS Accessibility Trees in the background without stealing your physical mouse cursor or window focus.
-  - Windows release installers (NSIS / MSI) and CLI zips automatically bundle `cua-driver.exe` right next to `rcua.exe` out of the box.
+  - Runs exclusively through [`trycua/cua`](https://github.com/trycua/cua)'s MIT-licensed `cua-driver` (`v0.76.8+` compatible, with legacy schema fallback) via a persistent stdio MCP sidecar (`cua-driver mcp`).
+  - Delivers clicks, typing (including element-token targeted `type_text`), `set_value_a11y`, `invoke_menu`, hotkeys, drags, scrolling, screenshots, and bounded/queried OS Accessibility Trees (`a11y_query`, `a11y_max_elements`, `a11y_max_depth`, `a11y_tree_format`) in the background without stealing your physical mouse cursor or window focus.
+  - Windows release installers (NSIS / MSI) and CLI zips automatically bundle `cua-driver.exe` and `agent-browser.exe` right next to `rcua.exe` out of the box.
+- **Dual-Engine Web & CDP Testing (`agent-browser` Sidecar)**:
+  - Optionally integrates [`vercel-labs/agent-browser`](https://github.com/vercel-labs/agent-browser) (Apache-2.0 native Rust CLI + persistent `mcp --tools core,network,state,debug,tabs` sidecar) for isolated web testing and interactive Tauri 2 WebView2 / Electron / Wails CDP debugging.
+  - Exposes 5 high-cohesion MCP tools (`web_open`, `web_observe`, `web_act_and_observe`, `web_inspect`, `web_close`) with `@eN` interactive snapshots, annotated screenshots, Console/Runtime errors, and HTTP 4xx/5xx network inspection — protected by `web_policy` (`allowed_origins`, `file://` workspace jail, and `ManagedAppOnly` CDP attach checks).
 - **Universal MCP + Code-Mode Scripting**:
   - Native **MCP Streamable HTTP** at `POST /mcp` (`Authorization: Bearer <token>`).
   - `rcua mcp-proxy` stdio bridge adding transparent incremental `workspace_sync` (respects `.gitignore`, preserves remote `target/` & `node_modules/` build caches).
@@ -121,7 +124,8 @@ A region uses native capture pixels in the order x, y, width, height. Pass the l
 - `crates/rcua-sync` — Incremental `blake3` + `zstd` workspace sync preserving remote build caches
 - `crates/rcua-platform` — Display/DPI, toolchain/runtime probing, `cua-driver`/native permission doctor, keep-awake
 - `crates/rcua-process` — Build/app runner, incremental log cursors, Rust/Go panic extraction, `script_run`
-- `crates/rcua-gui` — `GuiDriver` trait, persistent `cua-driver mcp` background adapter, visual diff, flight recorder
+- `crates/rcua-gui` — `GuiDriver` trait, schema-adaptive `cua-driver mcp` background adapter (`v0.76+`), visual diff, flight recorder
+- `crates/rcua-web` — Persistent `agent-browser mcp` Web/CDP sidecar adapter (`web_open`, `web_observe`, `web_act_and_observe`, `web_inspect`, `web_close`)
 - `crates/rcua-server` — Axum HTTP/WS server, MCP Streamable HTTP gateway, `rust-embed` Web UI
 - `crates/rcua-cli` — `rcua` CLI (`serve`, `mcp-proxy`, `sync`)
 - `apps/rcua-desktop` — Tauri 2 desktop window, system tray, and global emergency shortcut

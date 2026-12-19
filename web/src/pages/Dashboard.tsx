@@ -31,6 +31,20 @@ function Environment({ info, api, configure }: Props) {
       <div className="grow">{t('app.driver')} <small className="ml-2">{available ? report.cua_driver_version || info.active_gui_driver : t('dashboard.cuaMissing')}</small></div>
       {available ? <span className="ok">{t('dashboard.detected')}</span> : <button className="btn" onClick={configure}>{t('dashboard.configure')}</button>}
     </div>
+    <div className="line">
+      {report.agent_browser_available ? <CircleCheck className="ok" /> : <Info className="muted" />}
+      <div className="grow">
+        {t('dashboard.webDriver')}
+        <small className="ml-2">
+          {report.agent_browser_available
+            ? [report.agent_browser_version || info.active_web_driver, report.web_browser_name].filter(Boolean).join(' · ')
+            : t('dashboard.webMissing')}
+        </small>
+      </div>
+      {report.agent_browser_available
+        ? <span className="ok">{t('dashboard.detected')}</span>
+        : <button className="btn ghost" onClick={configure}>{t('dashboard.configure')}</button>}
+    </div>
     {platform === 'windows' && <div className="line">
       <Info className="muted" /><div className="grow">{t('dashboard.interactive_session')}<small className="block">{t('dashboard.sessionHint')}</small></div>
       <span className="muted shrink-0">{t('dashboard.not_required')}</span>

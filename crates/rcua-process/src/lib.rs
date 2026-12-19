@@ -604,19 +604,52 @@ def _call(method, path, payload=None):
 def node_info():
     return _call("GET", "/api/node/info")
 
-def observe(app_id=None, include_screenshot=False, include_a11y=True):
+def observe(app_id=None, include_screenshot=False, include_a11y=True, a11y_query=None):
     return _call("POST", "/api/gui/observe", {
         "app_id": app_id,
         "include_screenshot": include_screenshot,
         "include_a11y": include_a11y,
+        "a11y_query": a11y_query,
     })
 
-def act(actions, app_id=None, include_screenshot=False):
+def act(actions, app_id=None, include_screenshot=False, a11y_query=None):
     return _call("POST", "/api/gui/act", {
         "app_id": app_id,
         "actions": actions,
         "include_screenshot": include_screenshot,
+        "a11y_query": a11y_query,
     })
+
+def web_open(url=None, app_id=None, session=None, include_screenshot=False, annotate=False):
+    return _call("POST", "/api/web/open", {
+        "url": url,
+        "app_id": app_id,
+        "session": session,
+        "include_screenshot": include_screenshot,
+        "annotate": annotate,
+    })
+
+def web_observe(session=None, delta=False, include_screenshot=False, annotate=False):
+    return _call("POST", "/api/web/observe", {
+        "session": session,
+        "delta": delta,
+        "include_screenshot": include_screenshot,
+        "annotate": annotate,
+    })
+
+def web_act(actions, session=None, delta=False, include_screenshot=False):
+    return _call("POST", "/api/web/act", {
+        "session": session,
+        "actions": actions,
+        "delta": delta,
+        "include_screenshot": include_screenshot,
+    })
+
+def web_inspect(kind, session=None, **kwargs):
+    return _call("POST", "/api/web/inspect", {"kind": kind, "session": session, **kwargs})
+
+def web_close(session=None, all_sessions=False):
+    return _call("POST", "/api/web/close", {"session": session, "all": all_sessions})
 
 def logs(proc_id, cursor=0):
     return _call("GET", f"/api/processes/{proc_id}/logs?cursor={cursor}")
@@ -641,17 +674,18 @@ async function call(method, path, payload) {
 export const nodeInfo = () => call("GET", "/api/node/info");
 export const observe = (opts = {}) => call("POST", "/api/gui/observe", opts);
 export const act = (actions, opts = {}) => call("POST", "/api/gui/act", { actions, ...opts });
+export const webOpen = (opts = {}) => call("POST", "/api/web/open", opts);
+export const webObserve = (opts = {}) => call("POST", "/api/web/observe", opts);
+export const webAct = (actions, opts = {}) => call("POST", "/api/web/act", { actions, ...opts });
+export const webInspect = (kind, opts = {}) => call("POST", "/api/web/inspect", { kind, ...opts });
+export const webClose = (opts = {}) => call("POST", "/api/web/close", opts);
 export const logs = (procId, cursor = 0) => call("GET", `/api/processes/${procId}/logs?cursor=${cursor}`);
 "#;
 
     let py_path = scripts_dir.join("rcua_helper.py");
-    if !py_path.exists() {
-        std::fs::write(py_path, py_helper)?;
-    }
+    std::fs::write(py_path, py_helper)?;
     let js_path = scripts_dir.join("rcua_helper.mjs");
-    if !js_path.exists() {
-        std::fs::write(js_path, js_helper)?;
-    }
+    std::fs::write(js_path, js_helper)?;
     Ok(())
 }
 

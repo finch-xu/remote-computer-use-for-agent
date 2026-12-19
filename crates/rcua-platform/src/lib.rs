@@ -258,8 +258,170 @@ pub fn resolve_cua_driver_binary(configured: Option<&str>) -> Option<PathBuf> {
     find_in_path("cua-driver")
 }
 
+/// Locate the `agent-browser` binary (configured path, `RCUA_AGENT_BROWSER_PATH`, bundled sidecar
+/// next to exe, common install locations, or `PATH`).
+pub fn resolve_agent_browser_binary(configured: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(env_path) = std::env::var("RCUA_AGENT_BROWSER_PATH") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let pb = PathBuf::from(trimmed);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            #[cfg(windows)]
+            let sidecar_candidates = [
+                "agent-browser.exe",
+                "agent-browser-x86_64-pc-windows-msvc.exe",
+                "agent-browser-aarch64-pc-windows-msvc.exe",
+                "agent-browser-win32-x64.exe",
+            ];
+            #[cfg(not(windows))]
+            let sidecar_candidates = [
+                "agent-browser",
+                "agent-browser-aarch64-apple-darwin",
+                "agent-browser-x86_64-apple-darwin",
+                "agent-browser-darwin-arm64",
+                "agent-browser-darwin-x64",
+                "agent-browser-x86_64-unknown-linux-gnu",
+                "agent-browser-aarch64-unknown-linux-gnu",
+                "agent-browser-linux-x64",
+                "agent-browser-linux-arm64",
+            ];
+            for name in sidecar_candidates {
+                let sidecar = dir.join(name);
+                if sidecar.is_file() {
+                    return Some(sidecar);
+                }
+                let nested = dir.join("binaries").join(name);
+                if nested.is_file() {
+                    return Some(nested);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app_data);
+            candidates.push(base.join("Programs").join("agent-browser").join("agent-browser.exe"));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let base = PathBuf::from(appdata);
+            candidates.push(base.join("npm").join("agent-browser.cmd"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".cargo").join("bin").join("agent-browser.exe"));
+        }
+        for candidate in candidates {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/opt/homebrew/bin/agent-browser"),
+            PathBuf::from("/usr/local/bin/agent-browser"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".local").join("bin").join("agent-browser"));
+            candidates.push(home.join(".cargo").join("bin").join("agent-browser"));
+        }
+        for candidate in candidates {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    find_in_path("agent-browser")
+}
+
+/// Detect an installed Chromium-family browser (or agent-browser Chrome for Testing cache).
+pub fn detect_web_browser() -> Option<(String, PathBuf)> {
+    #[cfg(target_os = "macos")]
+    {
+        let mac_browsers = [
+            ("Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            ("Microsoft Edge", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ("Chromium", "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            ("Brave", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+        ];
+        for (name, path) in mac_browsers {
+            let pb = PathBuf::from(path);
+            if pb.is_file() {
+                return Some((name.to_string(), pb));
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut win_browsers: Vec<(&str, PathBuf)> = Vec::new();
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Ok(base) = std::env::var(env_key) {
+                let root = PathBuf::from(base);
+                win_browsers.push(("Google Chrome", root.join("Google\\Chrome\\Application\\chrome.exe")));
+                win_browsers.push(("Microsoft Edge", root.join("Microsoft\\Edge\\Application\\msedge.exe")));
+                win_browsers.push(("Brave", root.join("BraveSoftware\\Brave-Browser\\Application\\brave.exe")));
+            }
+        }
+        for (name, pb) in win_browsers {
+            if pb.is_file() {
+                return Some((name.to_string(), pb));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for (label, bin) in [
+            ("Google Chrome", "google-chrome"),
+            ("Chromium", "chromium"),
+            ("Chromium", "chromium-browser"),
+            ("Microsoft Edge", "microsoft-edge"),
+            ("Brave", "brave-browser"),
+        ] {
+            if let Some(pb) = find_in_path(bin) {
+                return Some((label.to_string(), pb));
+            }
+        }
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        let ab_cache = home.join(".agent-browser").join("browsers");
+        if ab_cache.is_dir() {
+            return Some(("Chrome for Testing (agent-browser)".to_string(), ab_cache));
+        }
+    }
+
+    None
+}
+
 /// Run permission diagnostics powered by `cua-driver` (pure CUA mode).
 pub fn check_permissions(configured_cua_path: Option<&str>) -> PermissionReport {
+    check_permissions_full(configured_cua_path, None)
+}
+
+/// Run host permission and sidecar diagnostics for both `cua-driver` and `agent-browser`.
+pub fn check_permissions_full(
+    configured_cua_path: Option<&str>,
+    configured_ab_path: Option<&str>,
+) -> PermissionReport {
     let cua_bin = resolve_cua_driver_binary(configured_cua_path);
     let cua_version = cua_bin.as_ref().and_then(|bin| {
         new_hidden_command(bin)
@@ -273,7 +435,26 @@ pub fn check_permissions(configured_cua_path: Option<&str>) -> PermissionReport 
             })
     });
 
-    host_permission_report(std::env::consts::OS, cua_bin.as_deref(), cua_version)
+    let mut report = host_permission_report(std::env::consts::OS, cua_bin.as_deref(), cua_version);
+
+    let ab_bin = resolve_agent_browser_binary(configured_ab_path);
+    let ab_version = ab_bin.as_ref().and_then(|bin| {
+        new_hidden_command(bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim().to_string();
+                if s.is_empty() { None } else { Some(s) }
+            })
+    });
+    let browser = detect_web_browser();
+    report.agent_browser_available = ab_bin.is_some();
+    report.agent_browser_version = ab_version;
+    report.web_browser_available = browser.is_some();
+    report.web_browser_name = browser.map(|(name, _)| name);
+    report
 }
 
 fn host_permission_report(
@@ -332,6 +513,10 @@ fn host_permission_report(
         screen_locked: detect_screen_locked(),
         cua_driver_available: cua_bin.is_some(),
         cua_driver_version: cua_version,
+        agent_browser_available: false,
+        agent_browser_version: None,
+        web_browser_available: false,
+        web_browser_name: None,
         items,
     }
 }

@@ -126,6 +126,10 @@ class RcuaClient:
         coordinate_grid: bool = False,
         image: Optional[Dict[str, Any]] = None,
         since: Optional[str] = None,
+        a11y_query: Optional[str] = None,
+        a11y_max_elements: Optional[int] = None,
+        a11y_max_depth: Optional[int] = None,
+        a11y_tree_format: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._request(
             "POST",
@@ -137,6 +141,10 @@ class RcuaClient:
                 "window_id": window_id,
                 "include_screenshot": include_screenshot,
                 "include_a11y": include_a11y,
+                "a11y_query": a11y_query,
+                "a11y_max_elements": a11y_max_elements,
+                "a11y_max_depth": a11y_max_depth,
+                "a11y_tree_format": a11y_tree_format,
                 "coordinate_grid": coordinate_grid,
             },
         )
@@ -150,6 +158,10 @@ class RcuaClient:
         include_a11y: bool = True,
         image: Optional[Dict[str, Any]] = None,
         frame_id: Optional[str] = None,
+        a11y_query: Optional[str] = None,
+        a11y_max_elements: Optional[int] = None,
+        a11y_max_depth: Optional[int] = None,
+        a11y_tree_format: Optional[str] = None,
     ) -> Dict[str, Any]:
         return self._request(
             "POST",
@@ -162,6 +174,10 @@ class RcuaClient:
                 "actions": actions,
                 "include_screenshot": include_screenshot,
                 "include_a11y": include_a11y,
+                "a11y_query": a11y_query,
+                "a11y_max_elements": a11y_max_elements,
+                "a11y_max_depth": a11y_max_depth,
+                "a11y_tree_format": a11y_tree_format,
             },
         )
 
@@ -185,6 +201,125 @@ class RcuaClient:
 
     def crash_summary(self, proc_id: str) -> Dict[str, Any]:
         return self._request("GET", f"/api/debug/crash/{proc_id}")
+
+    def web_open(
+        self,
+        url: Optional[str] = None,
+        app_id: Optional[str] = None,
+        cdp_target: Optional[str] = None,
+        session: Optional[str] = None,
+        headless: Optional[bool] = None,
+        viewport: Optional[List[int]] = None,
+        include_snapshot: bool = True,
+        include_screenshot: bool = False,
+        annotate: bool = False,
+        image: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/web/open",
+            {
+                "session": session,
+                "url": url,
+                "app_id": app_id,
+                "cdp_target": cdp_target,
+                "headless": headless,
+                "viewport": viewport,
+                "include_snapshot": include_snapshot,
+                "include_screenshot": include_screenshot,
+                "annotate": annotate,
+                "image": image or {},
+            },
+        )
+
+    def web_observe(
+        self,
+        session: Optional[str] = None,
+        interactive: bool = True,
+        compact: bool = False,
+        delta: bool = False,
+        selector: Optional[str] = None,
+        depth: Optional[int] = None,
+        include_screenshot: bool = False,
+        annotate: bool = False,
+        include_diagnostics: bool = True,
+        image: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/web/observe",
+            {
+                "session": session,
+                "interactive": interactive,
+                "compact": compact,
+                "delta": delta,
+                "selector": selector,
+                "depth": depth,
+                "include_screenshot": include_screenshot,
+                "annotate": annotate,
+                "include_diagnostics": include_diagnostics,
+                "image": image or {},
+            },
+        )
+
+    def web_act_and_observe(
+        self,
+        actions: List[Dict[str, Any]],
+        session: Optional[str] = None,
+        include_snapshot: bool = True,
+        delta: bool = False,
+        include_screenshot: bool = False,
+        annotate: bool = False,
+        include_diagnostics: bool = True,
+        image: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/web/act",
+            {
+                "session": session,
+                "actions": actions,
+                "include_snapshot": include_snapshot,
+                "delta": delta,
+                "include_screenshot": include_screenshot,
+                "annotate": annotate,
+                "include_diagnostics": include_diagnostics,
+                "image": image or {},
+            },
+        )
+
+    def web_inspect(
+        self,
+        kind: str,
+        session: Optional[str] = None,
+        request_id: Optional[str] = None,
+        filter: Optional[str] = None,
+        status: Optional[str] = None,
+        method: Optional[str] = None,
+        storage_type: Optional[str] = None,
+        key: Optional[str] = None,
+        script: Optional[str] = None,
+        clear: bool = False,
+    ) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/api/web/inspect",
+            {
+                "session": session,
+                "kind": kind,
+                "request_id": request_id,
+                "filter": filter,
+                "status": status,
+                "method": method,
+                "storage_type": storage_type,
+                "key": key,
+                "script": script,
+                "clear": clear,
+            },
+        )
+
+    def web_close(self, session: Optional[str] = None, all_sessions: bool = False) -> Dict[str, Any]:
+        return self._request("POST", "/api/web/close", {"session": session, "all": all_sessions})
 
     def run_script(
         self,

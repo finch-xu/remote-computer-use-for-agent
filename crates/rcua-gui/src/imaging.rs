@@ -74,7 +74,7 @@ impl Plan {
             self.edge
         }
     }
-    fn encode(self, mut img: RgbaImage, grid: bool) -> Result<(String, String, ImageInfo)> {
+    pub(super) fn encode(self, mut img: RgbaImage, grid: bool) -> Result<(String, String, ImageInfo)> {
         let (w, h) = img.dimensions();
         let [x, y, rw, rh] = self.region.unwrap_or([0, 0, w, h]);
         anyhow::ensure!(

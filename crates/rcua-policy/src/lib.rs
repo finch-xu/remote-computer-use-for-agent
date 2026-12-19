@@ -2,7 +2,7 @@ use chrono::Utc;
 use parking_lot::RwLock;
 use rcua_protocol::{
     AuditEvent, CommandPolicyMode, GuiScopeMode, PolicyConfig, RuntimeControlState, ScriptRuntime,
-    WindowInfo,
+    WebPolicy, WindowInfo,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -135,6 +135,12 @@ pub enum PolicyError {
     ScriptDepsDenied,
     #[error("ERR_OUT_OF_WINDOW_SCOPE: GUI action target is outside managed application windows (switch to Full Desktop mode to allow)")]
     OutOfWindowScope,
+    #[error("ERR_WEB_DISABLED: Web browser testing is disabled by host policy")]
+    WebDisabled,
+    #[error("ERR_WEB_URL_DENIED: URL '{0}' is blocked by host web policy ({1})")]
+    WebUrlDenied(String, String),
+    #[error("ERR_WEB_CDP_SCOPE: Attaching to external CDP target '{0}' is blocked in ManagedAppOnly mode (launch the app via app_launch with enable_cdp=true, or switch to FullDesktop)")]
+    WebCdpOutOfScope(String),
 }
 
 #[derive(Debug)]
@@ -466,6 +472,126 @@ impl PolicyEngine {
         Err(PolicyError::OutOfWindowScope)
     }
 
+    /// Verify Web/CDP browser automation is permitted by host policy and node is active.
+    pub fn validate_web_enabled(&self) -> Result<WebPolicy, PolicyError> {
+        self.ensure_active()?;
+        let web = self.policy.read().web_policy.clone();
+        if !web.enabled {
+            self.record_audit(
+                "web_guard",
+                "Blocked web action: web testing is disabled by host policy",
+                false,
+                None,
+                None,
+            );
+            return Err(PolicyError::WebDisabled);
+        }
+        Ok(web)
+    }
+
+    /// Validate a URL before navigating via `agent-browser`.
+    /// Blocks dangerous internal schemes, jails `file://` URLs inside `allowed_roots`,
+    /// and enforces `web_policy.allowed_origins` when non-empty.
+    pub fn validate_web_url(&self, raw_url: &str) -> Result<(), PolicyError> {
+        let web = self.validate_web_enabled()?;
+        let trimmed = raw_url.trim();
+        let lower = trimmed.to_lowercase();
+
+        if lower == "about:blank" {
+            return Ok(());
+        }
+
+        for blocked in [
+            "chrome://",
+            "chrome-extension://",
+            "edge://",
+            "brave://",
+            "opera://",
+            "vivaldi://",
+            "devtools://",
+            "view-source:",
+            "javascript:",
+            "data:",
+        ] {
+            if lower.starts_with(blocked) {
+                self.record_audit(
+                    "web_url_guard",
+                    &format!("Blocked disallowed browser scheme: {blocked}"),
+                    false,
+                    None,
+                    None,
+                );
+                return Err(PolicyError::WebUrlDenied(
+                    trimmed.to_string(),
+                    format!("disallowed scheme '{blocked}'"),
+                ));
+            }
+        }
+
+        if let Some(local_path) = strip_file_url(trimmed) {
+            self.validate_path(&local_path, false)?;
+            return Ok(());
+        }
+
+        let Some((scheme, host, port)) = parse_http_origin(trimmed) else {
+            self.record_audit(
+                "web_url_guard",
+                "Blocked invalid or unsupported URL scheme",
+                false,
+                None,
+                None,
+            );
+            return Err(PolicyError::WebUrlDenied(
+                trimmed.to_string(),
+                "only http://, https://, file:// (inside allowed workspaces), and about:blank are allowed".into(),
+            ));
+        };
+
+        if !web.allowed_origins.is_empty() {
+            let matched = web
+                .allowed_origins
+                .iter()
+                .any(|pattern| origin_matches(pattern, &scheme, &host, port));
+            if !matched {
+                self.record_audit(
+                    "web_url_guard",
+                    "Blocked web navigation: origin not in allowed_origins",
+                    false,
+                    Some(format!("{scheme}://{host}{}", port.map(|p| format!(":{p}")).unwrap_or_default())),
+                    None,
+                );
+                return Err(PolicyError::WebUrlDenied(
+                    trimmed.to_string(),
+                    "origin is not in web_policy.allowed_origins".into(),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Guard CDP attachment so `ManagedAppOnly` hosts only attach to `ProcessManager`-tracked apps.
+    pub fn validate_web_cdp_attach(
+        &self,
+        _cdp_port: Option<u16>,
+        is_managed_app: bool,
+        raw_target: &str,
+    ) -> Result<(), PolicyError> {
+        self.validate_web_enabled()?;
+        let scope = self.policy.read().gui_scope;
+        if scope == GuiScopeMode::ManagedAppOnly && !is_managed_app {
+            self.record_audit(
+                "web_cdp_guard",
+                "Blocked CDP attach to unmanaged browser target",
+                false,
+                Some(raw_target.to_string()),
+                None,
+            );
+            return Err(PolicyError::WebCdpOutOfScope(raw_target.to_string()));
+        }
+        Ok(())
+    }
+
     /// Generate a `cua-driver` compatible bounded capability manifest YAML reflecting current policy.
     pub fn generate_cua_capability_manifest(&self) -> String {
         let policy = self.policy.read();
@@ -643,6 +769,127 @@ fn has_dangerous_arg_pattern(base_cmd: &str, args: &[String]) -> bool {
     false
 }
 
+fn strip_file_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("file://") {
+        return None;
+    }
+    let rest = &url["file://".len()..];
+    let stripped = rest.strip_prefix("localhost").unwrap_or(rest);
+    let path_part = stripped.split(['?', '#']).next().unwrap_or(stripped);
+    // Handle Windows file:///C:/foo/bar -> C:/foo/bar
+    let normalized = if path_part.len() >= 3
+        && path_part.starts_with('/')
+        && path_part.as_bytes()[2] == b':'
+        && path_part.as_bytes()[1].is_ascii_alphabetic()
+    {
+        &path_part[1..]
+    } else {
+        path_part
+    };
+    Some(percent_decode_basic(normalized))
+}
+
+fn percent_decode_basic(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn parse_http_origin(url: &str) -> Option<(String, String, Option<u16>)> {
+    let (scheme, rest) = if let Some(r) = url
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("http://"))
+        .map(|_| &url[7..])
+    {
+        ("http".to_string(), r)
+    } else if let Some(r) = url
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+    {
+        ("https".to_string(), r)
+    } else {
+        return None;
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // Drop optional userinfo (e.g. user:pass@host)
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if hostport.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(after_open) = hostport.strip_prefix('[') {
+        let (ipv6, tail) = after_open.split_once(']')?;
+        let port = if let Some(p_str) = tail.strip_prefix(':') {
+            Some(p_str.parse::<u16>().ok()?)
+        } else {
+            None
+        };
+        (format!("[{}]", ipv6.to_ascii_lowercase()), port)
+    } else if let Some((h, p_str)) = hostport.rsplit_once(':') {
+        (h.to_ascii_lowercase(), Some(p_str.parse::<u16>().ok()?))
+    } else {
+        (hostport.to_ascii_lowercase(), None)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+fn effective_port(scheme: &str, port: Option<u16>) -> u16 {
+    port.unwrap_or(if scheme == "https" { 443 } else { 80 })
+}
+
+fn origin_matches(pattern: &str, scheme: &str, host: &str, port: Option<u16>) -> bool {
+    let p = pattern.trim().trim_end_matches('/').to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    if p == "*" {
+        return true;
+    }
+    if let Some((p_scheme, rest)) = p.split_once("://") {
+        if p_scheme != scheme {
+            return false;
+        }
+        if let Some((p_host, p_port)) = rest.rsplit_once(':') {
+            if p_port == "*" {
+                return p_host == host;
+            }
+            if let Ok(parsed_port) = p_port.parse::<u16>() {
+                return p_host == host && effective_port(scheme, port) == parsed_port;
+            }
+        }
+        return rest == host && port.is_none_or(|n| n == effective_port(scheme, None));
+    }
+    // Bare host or host:port pattern
+    if let Some((p_host, p_port)) = p.rsplit_once(':') {
+        if p_port == "*" {
+            return p_host == host;
+        }
+        if let Ok(parsed_port) = p_port.parse::<u16>() {
+            return p_host == host && effective_port(scheme, port) == parsed_port;
+        }
+    }
+    p == host
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -753,6 +1000,52 @@ mod tests {
         assert!(matches!(
             engine.validate_path(&dir.path().to_string_lossy(), false),
             Err(PolicyError::Killed)
+        ));
+    }
+
+    #[test]
+    fn web_policy_validates_schemes_file_jail_origins_and_cdp_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+
+        assert!(engine.validate_web_url("http://127.0.0.1:3000/app").is_ok());
+        assert!(engine.validate_web_url("about:blank").is_ok());
+        assert!(matches!(
+            engine.validate_web_url("chrome://settings"),
+            Err(PolicyError::WebUrlDenied(_, _))
+        ));
+        assert!(matches!(
+            engine.validate_web_url("javascript:alert(1)"),
+            Err(PolicyError::WebUrlDenied(_, _))
+        ));
+        assert!(matches!(
+            engine.validate_web_url("file:///etc/passwd"),
+            Err(PolicyError::PathOutOfScope(_))
+        ));
+
+        let inside_html = dir.path().join("index.html");
+        let file_url = format!("file://{}", inside_html.to_string_lossy());
+        assert!(engine.validate_web_url(&file_url).is_ok());
+
+        // CDP attach guard in ManagedAppOnly
+        assert!(engine.validate_web_cdp_attach(Some(9222), true, "9222").is_ok());
+        assert!(matches!(
+            engine.validate_web_cdp_attach(Some(9222), false, "9222"),
+            Err(PolicyError::WebCdpOutOfScope(_))
+        ));
+
+        // Origin allowlist enforcement
+        let mut policy = engine.get_policy();
+        policy.web_policy.allowed_origins = vec![
+            "http://localhost:*".into(),
+            "https://staging.example.com".into(),
+        ];
+        engine.update_policy(policy);
+        assert!(engine.validate_web_url("http://localhost:5173/login").is_ok());
+        assert!(engine.validate_web_url("https://staging.example.com/").is_ok());
+        assert!(matches!(
+            engine.validate_web_url("https://evil.example.com"),
+            Err(PolicyError::WebUrlDenied(_, _))
         ));
     }
 }

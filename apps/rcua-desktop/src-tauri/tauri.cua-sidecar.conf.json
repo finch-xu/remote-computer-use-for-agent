@@ -1,7 +1,8 @@
 {
   "bundle": {
     "externalBin": [
-      "binaries/cua-driver"
+      "binaries/cua-driver",
+      "binaries/agent-browser"
     ]
   }
 }

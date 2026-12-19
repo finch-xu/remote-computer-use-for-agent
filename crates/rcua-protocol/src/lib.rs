@@ -150,6 +150,26 @@ fn default_env_passthrough() -> Vec<String> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebPolicy {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub allow_headed: bool,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+}
+
+impl Default for WebPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_headed: true,
+            allowed_origins: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default)]
     pub allowed_roots: Vec<AllowedRoot>,
@@ -165,6 +185,8 @@ pub struct PolicyConfig {
     pub script_policy: ScriptPolicy,
     #[serde(default)]
     pub gui_scope: GuiScopeMode,
+    #[serde(default)]
+    pub web_policy: WebPolicy,
 }
 
 impl Default for PolicyConfig {
@@ -182,6 +204,7 @@ impl Default for PolicyConfig {
             env_passthrough: default_env_passthrough(),
             script_policy: ScriptPolicy::default(),
             gui_scope: GuiScopeMode::ManagedAppOnly,
+            web_policy: WebPolicy::default(),
         }
     }
 }
@@ -216,6 +239,8 @@ pub struct NodeConfig {
     pub gui_driver_mode: GuiDriverMode,
     #[serde(default)]
     pub cua_driver_path: Option<String>,
+    #[serde(default)]
+    pub agent_browser_path: Option<String>,
     #[serde(default = "default_true")]
     pub keep_awake_on_session: bool,
     #[serde(default = "default_true")]
@@ -240,6 +265,7 @@ impl Default for NodeConfig {
             language: default_language(),
             gui_driver_mode: GuiDriverMode::CuaSidecar,
             cua_driver_path: None,
+            agent_browser_path: None,
             keep_awake_on_session: true,
             minimize_to_tray: true,
             policy: PolicyConfig::default(),
@@ -317,6 +343,14 @@ pub struct PermissionReport {
     pub screen_locked: bool,
     pub cua_driver_available: bool,
     pub cua_driver_version: Option<String>,
+    #[serde(default)]
+    pub agent_browser_available: bool,
+    #[serde(default)]
+    pub agent_browser_version: Option<String>,
+    #[serde(default)]
+    pub web_browser_available: bool,
+    #[serde(default)]
+    pub web_browser_name: Option<String>,
     pub items: Vec<PermissionItem>,
 }
 
@@ -330,6 +364,8 @@ pub struct NodeInfo {
     pub listen_port: u16,
     pub control_state: RuntimeControlState,
     pub active_gui_driver: String,
+    #[serde(default)]
+    pub active_web_driver: String,
     pub displays: Vec<DisplayInfo>,
     pub toolchains: Vec<ToolchainInfo>,
     pub script_runtimes: Vec<ToolchainInfo>,
@@ -578,6 +614,17 @@ pub enum GuiAction {
     },
     ClickA11y {
         a11y_id: String,
+        #[serde(default = "default_mouse_button")]
+        button: String,
+        #[serde(default)]
+        double: bool,
+    },
+    SetValueA11y {
+        a11y_id: String,
+        value: String,
+    },
+    InvokeMenu {
+        path: Vec<String>,
     },
     Move {
         x: i32,
@@ -591,6 +638,8 @@ pub enum GuiAction {
     },
     TypeText {
         text: String,
+        #[serde(default)]
+        a11y_id: Option<String>,
     },
     Hotkey {
         keys: Vec<String>,
@@ -714,6 +763,14 @@ pub struct GuiObserveRequest {
     #[serde(default = "default_true")]
     pub include_a11y: bool,
     #[serde(default)]
+    pub a11y_query: Option<String>,
+    #[serde(default)]
+    pub a11y_max_elements: Option<u32>,
+    #[serde(default)]
+    pub a11y_max_depth: Option<u32>,
+    #[serde(default)]
+    pub a11y_tree_format: Option<String>,
+    #[serde(default)]
     pub coordinate_grid: bool,
     #[serde(default)]
     pub max_width: Option<u32>,
@@ -729,6 +786,12 @@ pub struct GuiObserveResult {
     pub screenshot_mime: Option<String>,
     pub screenshot_b64: Option<String>,
     pub a11y_tree_compact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a11y_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a11y_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a11y_elements: Option<serde_json::Value>,
     pub logs_delta: Vec<LogLine>,
     pub panic_summary: Option<String>,
 }
@@ -751,6 +814,14 @@ pub struct GuiActAndObserveRequest {
     #[serde(default = "default_true")]
     pub include_a11y: bool,
     #[serde(default)]
+    pub a11y_query: Option<String>,
+    #[serde(default)]
+    pub a11y_max_elements: Option<u32>,
+    #[serde(default)]
+    pub a11y_max_depth: Option<u32>,
+    #[serde(default)]
+    pub a11y_tree_format: Option<String>,
+    #[serde(default)]
     pub coordinate_grid: bool,
 }
 
@@ -771,6 +842,12 @@ pub struct GuiActAndObserveResult {
     pub screenshot_mime: Option<String>,
     pub screenshot_b64: Option<String>,
     pub a11y_tree_compact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a11y_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a11y_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub a11y_elements: Option<serde_json::Value>,
     pub logs_delta: Vec<LogLine>,
     pub panic_summary: Option<String>,
 }
@@ -831,6 +908,277 @@ pub struct DiscoveredPeer {
     pub arch: Option<String>,
     pub version: Option<String>,
     pub configured_peer_id: Option<String>,
+}
+
+// ============================================================
+// Web & CDP Browser Testing (agent-browser Sidecar)
+// ============================================================
+
+fn default_local_storage() -> String {
+    "local".into()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WebOpenRequest {
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub cdp_target: Option<String>,
+    #[serde(default)]
+    pub headless: Option<bool>,
+    #[serde(default)]
+    pub viewport: Option<[u32; 2]>,
+    #[serde(default = "default_true")]
+    pub include_snapshot: bool,
+    #[serde(default)]
+    pub include_screenshot: bool,
+    #[serde(default)]
+    pub annotate: bool,
+    #[serde(default)]
+    pub image: ImageOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebObserveRequest {
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default = "default_true")]
+    pub interactive: bool,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
+    pub delta: bool,
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub depth: Option<u32>,
+    #[serde(default)]
+    pub include_screenshot: bool,
+    #[serde(default)]
+    pub annotate: bool,
+    #[serde(default = "default_true")]
+    pub include_diagnostics: bool,
+    #[serde(default)]
+    pub image: ImageOptions,
+}
+
+impl Default for WebObserveRequest {
+    fn default() -> Self {
+        Self {
+            session: None,
+            interactive: true,
+            compact: false,
+            delta: false,
+            selector: None,
+            depth: None,
+            include_screenshot: false,
+            annotate: false,
+            include_diagnostics: true,
+            image: ImageOptions::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebObserveResult {
+    pub driver: String,
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    #[serde(default)]
+    pub console_errors: Vec<String>,
+    #[serde(default)]
+    pub failed_requests: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_info: Option<ImageInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WebAction {
+    Open {
+        url: String,
+    },
+    Click {
+        selector: String,
+        #[serde(default)]
+        double: bool,
+    },
+    Fill {
+        selector: String,
+        text: String,
+    },
+    Type {
+        selector: String,
+        text: String,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default)]
+        delay_ms: Option<u64>,
+    },
+    Press {
+        key: String,
+    },
+    Hover {
+        selector: String,
+    },
+    Select {
+        selector: String,
+        values: Vec<String>,
+    },
+    Check {
+        selector: String,
+        #[serde(default = "default_true")]
+        checked: bool,
+    },
+    Scroll {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        direction: Option<String>,
+        #[serde(default)]
+        amount: Option<i32>,
+    },
+    WaitFor {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        ms: Option<u64>,
+    },
+    Eval {
+        script: String,
+    },
+    CookiesSet {
+        name: String,
+        value: String,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        domain: Option<String>,
+    },
+    StorageSet {
+        #[serde(default = "default_local_storage")]
+        storage_type: String,
+        key: String,
+        value: String,
+    },
+    Dialog {
+        accept: bool,
+        #[serde(default)]
+        prompt_text: Option<String>,
+    },
+    Navigate {
+        action: String,
+    },
+    TabSwitch {
+        tab: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebActAndObserveRequest {
+    #[serde(default)]
+    pub session: Option<String>,
+    pub actions: Vec<WebAction>,
+    #[serde(default = "default_true")]
+    pub include_snapshot: bool,
+    #[serde(default)]
+    pub delta: bool,
+    #[serde(default)]
+    pub include_screenshot: bool,
+    #[serde(default)]
+    pub annotate: bool,
+    #[serde(default = "default_true")]
+    pub include_diagnostics: bool,
+    #[serde(default)]
+    pub image: ImageOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebActAndObserveResult {
+    pub driver: String,
+    pub session: String,
+    pub actions_executed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    #[serde(default)]
+    pub console_errors: Vec<String>,
+    #[serde(default)]
+    pub failed_requests: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_info: Option<ImageInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebInspectKind {
+    NetworkRequests,
+    NetworkRequest,
+    Console,
+    Errors,
+    Cookies,
+    Storage,
+    Tabs,
+    Vitals,
+    A11yAudit,
+    Eval,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebInspectRequest {
+    #[serde(default)]
+    pub session: Option<String>,
+    pub kind: WebInspectKind,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub filter: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub storage_type: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WebCloseRequest {
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub all: bool,
 }
 
 // ============================================================
@@ -917,5 +1265,32 @@ mod tests {
             serde_json::to_string(&GuiDriverMode::CuaSidecar).unwrap(),
             "\"cua_sidecar\""
         );
+    }
+
+    #[test]
+    fn gui_action_and_policy_remain_backward_compatible() {
+        let click: GuiAction =
+            serde_json::from_str(r#"{"type":"click_a11y","a11y_id":"s00000001:3"}"#).unwrap();
+        assert!(matches!(
+            click,
+            GuiAction::ClickA11y { button, double: false, .. } if button == "left"
+        ));
+        let typed: GuiAction =
+            serde_json::from_str(r#"{"type":"type_text","text":"hi"}"#).unwrap();
+        assert!(matches!(typed, GuiAction::TypeText { a11y_id: None, .. }));
+        let set_val: GuiAction = serde_json::from_str(
+            r#"{"type":"set_value_a11y","a11y_id":"s00000001:4","value":"abc"}"#,
+        )
+        .unwrap();
+        assert!(matches!(set_val, GuiAction::SetValueA11y { .. }));
+        let menu: GuiAction =
+            serde_json::from_str(r#"{"type":"invoke_menu","path":["File","Save As..."]}"#)
+                .unwrap();
+        assert!(matches!(menu, GuiAction::InvokeMenu { path } if path.len() == 2));
+
+        let legacy_policy: PolicyConfig = serde_json::from_str("{}").unwrap();
+        assert!(legacy_policy.web_policy.enabled);
+        assert!(legacy_policy.web_policy.allow_headed);
+        assert!(legacy_policy.web_policy.allowed_origins.is_empty());
     }
 }

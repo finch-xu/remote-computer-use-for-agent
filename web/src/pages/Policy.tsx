@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowUp, CodeXml, Folder, FolderOpen, KeyRound, Monitor, Plus, Settings, Shield, Trash2 } from 'lucide-react';
+import { ArrowUp, CodeXml, Folder, FolderOpen, Globe, KeyRound, Monitor, Plus, Settings, Shield, Trash2 } from 'lucide-react';
 import { pickLocalDirectoryNative, type RcuaApi } from '../api';
-import type { GuiScopeMode, NodeConfig, PolicyConfig, ScriptPolicy } from '../types';
+import type { GuiScopeMode, NodeConfig, PolicyConfig, ScriptPolicy, WebPolicy } from '../types';
 import { Dialog, ErrorText, Switch } from '../components/ui';
 
 function DirectoryBrowser({ api, select, close }: { api: RcuaApi; select: (path: string) => void; close: () => void }) {
@@ -34,12 +34,14 @@ export default function Policy({ config, api, onTokenRotated, driverFocus }: Pro
   const client = useQueryClient();
   const [changes, setChanges] = useState<Partial<NodeConfig>>({});
   const [path, setPath] = useState('');
+  const [origin, setOrigin] = useState('');
   const [browse, setBrowse] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const draft = { ...config, ...changes };
   const { policy } = draft;
   const roots = policy.allowed_roots;
   const script = policy.script_policy;
+  const web: WebPolicy = policy.web_policy ?? { enabled: true, allow_headed: true, allowed_origins: [] };
   const dirty = JSON.stringify(config) !== JSON.stringify(draft);
   const save = useMutation({
     mutationFn: () => api.saveConfig(draft),
@@ -56,6 +58,13 @@ export default function Policy({ config, api, onTokenRotated, driverFocus }: Pro
   }
   const editPolicy = (patch: Partial<PolicyConfig>) => update({ policy: { ...policy, ...patch } });
   const editScript = (patch: Partial<ScriptPolicy>) => editPolicy({ script_policy: { ...script, ...patch } });
+  const editWeb = (patch: Partial<WebPolicy>) => editPolicy({ web_policy: { ...web, ...patch } });
+  function addOrigin(value: string) {
+    const trimmed = value.trim();
+    if (!trimmed || web.allowed_origins.includes(trimmed)) return;
+    editWeb({ allowed_origins: [...web.allowed_origins, trimmed] });
+    setOrigin('');
+  }
   function addRoot(value: string) {
     const trimmed = value.trim();
     if (!trimmed || roots.some(root => root.path === trimmed)) return;
@@ -119,6 +128,33 @@ export default function Policy({ config, api, onTokenRotated, driverFocus }: Pro
             onChange={event => update({ cua_driver_path: event.target.value.trim() ? event.target.value : null })} />
           <small>{t('policy.cuaOnlyHint')}</small>
         </label>
+      </section>
+      <section className="panel">
+        <div className="panel-head"><h2><Globe />{t('policy.webTitle')}</h2>
+          <Switch label={t('policy.enabled')} checked={web.enabled} change={enabled => editWeb({ enabled })} />
+        </div>
+        <p className="setting-hint">{t('policy.webDesc')}</p>
+        <fieldset disabled={!web.enabled}>
+          <Switch label={t('policy.webAllowHeaded')} checked={web.allow_headed} change={allow_headed => editWeb({ allow_headed })} />
+          <label className="field">{t('policy.webDriver')}
+            <input className="font-mono" value={draft.agent_browser_path ?? ''} placeholder={t('policy.webPathPlaceholder')}
+              onChange={event => update({ agent_browser_path: event.target.value.trim() ? event.target.value : null })} />
+            <small>{t('policy.webDriverHint')}</small>
+          </label>
+          <div className="field">
+            <span>{t('policy.webAllowedOrigins')}</span>
+            {web.allowed_origins.map(item => <div key={item} className="line">
+              <code className="grow break-all">{item}</code>
+              <button type="button" className="btn icon ghost danger" title={t('common.remove')} onClick={() => editWeb({ allowed_origins: web.allowed_origins.filter(o => o !== item) })}><Trash2 /></button>
+            </div>)}
+            <div className="row flex-wrap">
+              <input className="grow font-mono" value={origin} placeholder={t('policy.webOriginPlaceholder')} onChange={event => setOrigin(event.target.value)}
+                onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); addOrigin(origin); } }} />
+              <button type="button" className="btn" disabled={!origin.trim() || web.allowed_origins.includes(origin.trim())} onClick={() => addOrigin(origin)}><Plus />{t('policy.add')}</button>
+            </div>
+            <small>{t('policy.webOriginsHint')}</small>
+          </div>
+        </fieldset>
       </section>
       <section className="panel">
         <div className="panel-head"><h2><Settings />{t('policy.system')}</h2></div>
